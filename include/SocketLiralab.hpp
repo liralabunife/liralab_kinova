@@ -35,6 +35,13 @@ namespace KinovaLiralab
         _brokenPipeCallback = brokenPipeCallback;
         _server = socket(AF_INET, SOCK_STREAM, 0);
         if (_server < 0) {perror("socket"); return;}
+        int opt = 1;
+        if (setsockopt(_server, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+            perror("setsockopt SO_REUSEADDR");
+            close(_server);
+            _server = -1;
+            return;
+        }
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -152,7 +159,14 @@ namespace KinovaLiralab
         std::string token;
 
         while (std::getline(ss, token, ';')) {
-            v.push_back(std::stod(token));
+            try{
+                v.push_back(std::stod(token));
+            }
+            catch(const std::exception& e)
+            {
+                std::cerr << ">>> Last message received: " << resultAsString << std::endl;
+                throw;
+            }
         }
         if(v.size() == 0) return -1.0;
         return v[0];

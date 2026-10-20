@@ -59,7 +59,7 @@ int main(int argc, char **argv)
                 std::cout << 2-i << "]" << std::flush;
             }
             std::cout << "\b\bTORQUE CONTROL READY]" << std::endl;
-            int GRID_SIZE = 5;
+            int GRID_SIZE = 3;
             float CELL_SIZE_X = 0.02;
             float CELL_SIZE_Y = 0.02;
             float CELL_SIZE_Z = 0.02;
@@ -75,29 +75,30 @@ int main(int argc, char **argv)
                     for(int y = 0; y < GRID_SIZE; y++)
                     {
                         printf("(%d, %d)\n", x, y);
-    
+
+                        // Traslazione sopra la cella corrente.
+                        nextFrame.p = initialFrame.p + KDL::Vector(CELL_SIZE_X * x, CELL_SIZE_Y * y, 0.02);
+
                         robot->SetEquilibriumPoseWithCustomVelocity(nextFrame, 0.01);
                         robot->WaitUntilReachedPosition(nextFrame);
-    
+
+                        nextFrame.p[2] = Z0 - CELL_SIZE_Z * z;
+
+                        robot->SetEquilibriumPoseWithCustomVelocity(nextFrame, 0.01);
+                        robot->WaitUntilReachedPosition(nextFrame);
+
                         socket.Write("MEASURE");
                         float diameter = socket.ReadGridStep();
-            
-                        if(diameter > 0)
+
+                        if (diameter > 0)
                         {
                             std::cout << "AORTA DIAMETER: " << diameter << std::endl;
-                            while(socket.Read() != "QUIT");
-                            goto end_app;   // fuck yea a goto to perform multiple breaks
-                        }      
-    
+                            goto end_app;
+                        }
+
                         nextFrame.p[2] = Z0 + 0.02;
                         robot->SetEquilibriumPoseWithCustomVelocity(nextFrame, 0.01);
                         robot->WaitUntilReachedPosition(nextFrame);
-    
-                        nextFrame.p = initialFrame.p + KDL::Vector(CELL_SIZE_X * x, CELL_SIZE_Y * y, 0.02);
-                        robot->SetEquilibriumPoseWithCustomVelocity(nextFrame, 0.01);
-                        robot->WaitUntilReachedPosition(nextFrame);
-    
-                        nextFrame.p[2] = Z0 - CELL_SIZE_Z * z;
                     }
                 }
             }
@@ -107,14 +108,13 @@ int main(int argc, char **argv)
         // **************** GRID SEARCH ************
         // *****************************************
         if(app == "JUGULAR")
-        {   
-            std::cout << "Position the probe on the neck and press START" << std::endl;
+        {
+            std::cout << "Position the probe on belly and press START" << std::endl;
             robot->StartHandGuidance();
             while(socket.Read() != "START");
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    
+
             // ---------- Wait acknoledge from python
-            while(socket.Read() != "RUN");
             robot->StopApp();
             robot->TorqueControl();
             std::cout << "Wait for torque control... [3]" << std::flush;
@@ -125,7 +125,6 @@ int main(int argc, char **argv)
                 std::cout << 2-i << "]" << std::flush;
             }
             std::cout << "\b\bTORQUE CONTROL READY]" << std::endl;
-    
             int GRID_SIZE = 5;
             float CELL_SIZE_X = 0.02;
             float CELL_SIZE_Y = 0.02;
@@ -151,7 +150,7 @@ int main(int argc, char **argv)
             
                         if(diameter > 0)
                         {
-                            std::cout << "AORTA DIAMETER: " << diameter << std::endl;
+                            std::cout << "JUGULAR DIAMETER: " << diameter << std::endl;
                             goto end_app;   // fuck yea a goto to perform multiple breaks
                         }      
     

@@ -842,6 +842,10 @@ namespace KinovaLiralab
             {
                 return;
             }
+            else
+            {
+                sqrTreshold += (0.05)*sqrTreshold;
+            }
         }
     }
     /* ------------- */
