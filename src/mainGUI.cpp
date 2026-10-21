@@ -95,6 +95,7 @@ int main(int argc, char **argv)
                             std::cout << "AORTA DIAMETER: " << diameter << std::endl;
                             goto end_app;
                         }
+                        if (diameter < 99) goto end_app;
 
                         nextFrame.p[2] = Z0 + 0.02;
                         robot->SetEquilibriumPoseWithCustomVelocity(nextFrame, 0.01);

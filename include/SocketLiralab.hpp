@@ -167,6 +167,7 @@ namespace KinovaLiralab
         std::stringstream ss(resultAsString);
         std::string token;
 
+        if(resultAsString == "QUIT") return -100;
         while (std::getline(ss, token, ';')) {
             try{
                 v.push_back(std::stod(token));
