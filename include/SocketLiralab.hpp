@@ -135,7 +135,16 @@ namespace KinovaLiralab
         std::string token;
 
         if(resultAsString == "QUIT") return -1;
-        while (std::getline(ss, token, ';')) {v.push_back(std::stod(token));}
+        while (std::getline(ss, token, ';')) {
+            try{
+                v.push_back(std::stod(token));
+            }
+            catch(const std::exception& e)
+            {
+                std::cerr << ">>> Last message received: " << resultAsString << std::endl;
+                throw;
+            }
+        }
 
         if (v.size() != 4) {
             std::cout << "String must contain exactly 4 values:\nREAD: " << resultAsString << std::endl;

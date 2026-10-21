@@ -34,9 +34,9 @@ int main(int argc, char **argv)
 
     while (true)
     {
-        std::cout << "WAITING FOR APP:\n\t-[AORTA]\n\t-[JUGULAR]\n\t-[QUIT]" << std::endl;
+        std::cout << "WAITING FOR APP:\n\t-[AORTA]\n\t-[JUGULAR]\n\t-[AORTA_HUMAN]\n\t-[QUIT]" << std::endl;
         std::string app = socket.Read();
-        while(app != "AORTA" && app != "JUGULAR" && app != "QUIT");
+        while(app != "AORTA" && app != "JUGULAR" && app != "AORTA_HUMAN" && app != "QUIT");
     
         // ********************************************
         // ************ GRID CONTROL AORTA ************
@@ -165,6 +165,55 @@ int main(int argc, char **argv)
                         nextFrame.p[2] = Z0 - CELL_SIZE_Z * z;
                     }
                 }
+            }
+        }
+
+
+        if(app == "AORTA_HUMAN")
+        {
+            std::cout << "Position the probe on belly and press START" << std::endl;
+            robot->StartHandGuidance();
+            while(socket.Read() != "START");
+
+            bool setTare = true;
+            double sensorWrench[6];
+
+            // ---------- Send initial position
+            KinovaLiralab::RobotState state = robot->GetRobotState();
+            socket.WriteRobotState(state, sensorWrench, true); // sensorWrench is not usefull
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+
+            // ---------- Wait acknoledge from python
+            robot->StopApp();
+            robot->TorqueControl();
+            std::cout << "Wait for torque control... [3]" << std::flush;
+            for(int i = 0; i < 3; i++)
+            {
+                std::cout << "\b\b";
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                std::cout << 2-i << "]" << std::flush;
+            }
+            std::cout << "\b\bTORQUE CONTROL READY]" << std::endl;
+            ZForceControl* zForceControl = new ZForceControl(robot, forceSensor);
+
+            double x,y,fz;
+            while(true)
+            {
+                if(setTare)
+                {
+                    setTare = false;
+                    forceSensor->SetTare();
+                }
+
+                // Prepare inputs
+                state = robot->GetRobotState();
+                forceSensor->ReceiveAllForceAndTorque();   
+                forceSensor->GetWrenchCompensated(sensorWrench, state);
+                // Send to python
+                socket.WriteRobotState(state, sensorWrench, true);
+                //
+                if(socket.ReadForceControlCommand(x,y,fz) < 0) break;
+                zForceControl->RunControlHybrid(x,y, fz);
             }
         }
 
