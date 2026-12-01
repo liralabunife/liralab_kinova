@@ -66,6 +66,10 @@
         {
           "label": "Test sensor",
           "cmd": "docker exec aurovas /root/ws/src/liralab_kinova/docker/bin/ft-test"
+        },
+        {
+          "label": "Probe (all addresses)",
+          "cmd": "docker exec aurovas /root/ws/src/liralab_kinova/docker/bin/ft-probe"
         }
       ]
     },

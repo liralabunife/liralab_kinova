@@ -1,0 +1,27 @@
+#!/bin/bash
+# Look for the IIT STRAIN F/T sensor on the CAN bus when "ft-test" gets nothing (manual MU2007_RBCS_RC_STRAIN).
+# For each bitrate, for each board address D = 1..15:
+#   GET_FW_VERSION  ID 0x20D-style  (class 2 << 8 | src 0 << 4 | D), data 1C       -> answer from 0x2D0-style (D << 4)
+#   SET_TXMODE 0    same ID, data 07 00 (transmit calibrated data)                  -> force/torque 0x3DA / 0x3DB style
+# then prints every frame seen and the bus state. The C++ uses address 13 (ID 0x20D) only.
+# Not while the C++ is using the sensor. Leaves the interface up at 1 Mbit/s.
+IF=${FT_CAN_INTERFACE:-can0}
+RATES=${*:-1000000 500000 250000 125000}
+if pgrep -f liralab_state_machine >/dev/null; then echo "the C++ is running: stop it first"; exit 3; fi
+for BR in $RATES; do
+  ip link set "$IF" down; ip link set "$IF" up type can bitrate "$BR" restart-ms 100 || exit 2
+  T=$(mktemp)
+  timeout 3 candump -L "$IF" > "$T" & sleep 0.2
+  for D in $(seq 1 15); do
+    ID=$(printf "%03X" $(( (2 << 8) | (0 << 4) | D )))
+    cansend "$IF" "$ID#1C" 2>/dev/null; sleep 0.02
+    cansend "$IF" "$ID#0700" 2>/dev/null; sleep 0.02
+  done
+  wait
+  RX=$(grep -v -E " (2[0-9A-F]{2})#(1C|0700)$" "$T" | grep -v "#1C$" )
+  N=$(echo -n "$RX" | grep -c .)
+  echo "== $BR bit/s: $N frames from other nodes; $(ip -d link show "$IF" | grep -o "state [A-Z-]* (berr-counter tx [0-9]* rx [0-9]*)")"
+  echo "$RX" | awk 'NF{split($3,a,"#"); c[a[1]]++; if(!(a[1] in s)) s[a[1]]=$3} END{for(k in c) printf "   ID %s x%d   e.g. %s\n", k, c[k], s[k]}' | sort
+  rm -f "$T"
+done
+ip link set "$IF" down; ip link set "$IF" up type can bitrate 1000000
