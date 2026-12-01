@@ -435,6 +435,7 @@ class FtLive:
                 try:
                     fr = s.recv(16)
                 except socket.timeout:
+                    yield None                         # lets _run check the time-outs
                     continue
                 cid, dlc, data = struct.unpack("<IB3x8s", fr)
                 if cid in (0x3DA, 0x3DB) and dlc >= 6:
@@ -466,6 +467,8 @@ class FtLive:
                     raw = next(gen)
                 except StopIteration:
                     return
+                if raw is None:
+                    continue
                 now = time.time()
                 first = first or now
                 if self.retare:
