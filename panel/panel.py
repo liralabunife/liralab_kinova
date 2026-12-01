@@ -12,7 +12,7 @@ The panel is the client of liralab_state_machine (TCP, see PROTOCOL.md) and answ
 
   python3 panel/panel.py                         # simulation (a fake state machine), http://127.0.0.1:8095
   python3 panel/panel.py --real --host 0.0.0.0   # on the Jetson: runs the device commands of devices.json
-  python3 panel/panel.py --real --sim-robot      # real devices and ML, simulated Kinova and F/T (tests without robot)
+  python3 panel/panel.py --real --sim-robot      # real Docker and ML, simulated Kinova, F/T, ultrasound (no robot)
 """
 
 import argparse
@@ -80,7 +80,8 @@ class Device:
         self.proc = None
         self.busy = False          # a start/stop/action command is running
         self.t_change = 0.0
-        self.sim = panel.mock or (panel.sim_robot and self.id in ("kinova", "ft"))   # simulated: nothing is run
+        # simulated: nothing is run. With --sim-robot also the ultrasound (its frames are recorded by the C++, fake there)
+        self.sim = panel.mock or (panel.sim_robot and self.id in ("kinova", "ft", "echo"))
 
     def as_dict(self):
         return {"id": self.id, "name": self.name, "detail": self.detail, "state": self.state, "info": self.info,
