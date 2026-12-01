@@ -12,7 +12,12 @@ case "${1:-start}" in
     nohup python3 "$DIR/panel.py" --real --host 0.0.0.0 --port "$PORT" > "$LOG" 2>&1 &
     sleep 2; tail -3 "$LOG"
     for ip in $(hostname -I); do case $ip in 10.10.*|100.*) echo "open http://$ip:$PORT";; esac; done ;;
-  stop)   pkill -INT -f "python3 $DIR/panel.py" && echo "panel stopped (the container and the C++ keep running)" ;;
+  stop)
+    running || { echo "panel not running"; exit 0; }
+    pkill -TERM -f "python3 $DIR/panel.py"
+    for i in $(seq 30); do running || break; sleep 0.2; done
+    running && { pkill -KILL -f "python3 $DIR/panel.py"; echo "panel killed"; } \
+            || echo "panel stopped (the container and the C++ keep running)" ;;
   log)    tail -${2:-40} "$LOG" ;;
   status) running && echo "panel running" || echo "panel not running" ;;
   *) echo "usage: $0 [start|stop|log|status]"; exit 1 ;;

@@ -925,6 +925,11 @@ def main():
 
     panel.slow_tick()
     threading.Thread(target=loop, daemon=True).start()
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupt)      # aurovas-panel.sh stop: leave cleanly (QUIT to the C++)
+    signal.signal(signal.SIGINT, interrupt)       # also when started in the background (SIGINT ignored there)
+
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(panel))
     print(f"Aurovas panel on http://{args.host}:{args.port} ({'real' if args.real else 'simulation'})", flush=True)
     try:
