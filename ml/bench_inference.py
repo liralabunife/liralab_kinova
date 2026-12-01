@@ -95,6 +95,22 @@ def gpu_mem_mb(device):
     return round(torch.cuda.max_memory_allocated() / 2**20, 1) if device.type == "cuda" else None
 
 
+def cuda_graph(fn_on_static, fp16=False):
+    """Capture fn_on_static() (fixed shapes) in a CUDA graph: one launch instead of hundreds of kernels."""
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            with torch.autocast("cuda", dtype=torch.float16, enabled=fp16):
+                fn_on_static()
+    torch.cuda.current_stream().wait_stream(side)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        with torch.autocast("cuda", dtype=torch.float16, enabled=fp16):
+            fn_on_static()
+    return g.replay
+
+
 # ------------------------------------------------------------------------------------------ networks
 
 def make_segmentator(kind, weights, tmpdir):
@@ -152,6 +168,7 @@ def main():
     ap.add_argument("--chunk-size", type=int, default=100)
     ap.add_argument("--n-action-steps", type=int, default=0, help="0 = chunk size (lerobot default)")
     ap.add_argument("--no-fp16", action="store_true", help="skip the fp16 (autocast) forward timings")
+    ap.add_argument("--threads", type=int, default=0, help="torch and OpenCV CPU threads (0 = library default)")
     ap.add_argument("--out", default="", help="write the results as JSON")
     args = ap.parse_args()
 
@@ -160,6 +177,9 @@ def main():
     device = torch.device(args.device)
     torch.backends.cudnn.benchmark = True
     torch.set_grad_enabled(False)
+    if args.threads:
+        torch.set_num_threads(args.threads)
+        cv2.setNumThreads(args.threads)
     fp16 = device.type == "cuda" and not args.no_fp16
     it, wu = args.iters, args.warmup
 
@@ -168,6 +188,7 @@ def main():
             "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
             "trained_weights": {"seg_aorta": bool(args.seg_aorta), "seg_jugular": bool(args.seg_jugular),
                                 "policy": bool(args.policy)},
+            "torch_threads": torch.get_num_threads(), "cv2_threads": cv2.getNumThreads(),
             "time": time.strftime("%Y-%m-%d %H:%M:%S")}
     print("=" * 78)
     print(" ".join(f"{k}={v}" for k, v in info.items() if k != "trained_weights"))
@@ -201,6 +222,12 @@ def main():
                 with torch.autocast("cuda", dtype=torch.float16):
                     seg.model(x)
             r["forward_fp16"] = timeit(f16, device, it, wu)
+        if device.type == "cuda":
+            for tag, half in (("forward_cudagraph_fp32", False), ("forward_cudagraph_fp16", True)):
+                try:
+                    r[tag] = timeit(cuda_graph(lambda: seg.model(x), half), device, it, wu)
+                except Exception as e:
+                    print(f"  {name} {tag}: not possible ({type(e).__name__}: {str(e)[:80]})")
         mask = seg.get_segmented_mask(frames[0])
         r["postprocess"] = timeit(lambda: diameter_mm(mask), torch.device("cpu"), it, 5)
         r["params_M"] = round(sum(p.numel() for p in seg.model.parameters()) / 1e6, 2)
@@ -222,6 +249,15 @@ def main():
             with torch.autocast("cuda", dtype=torch.float16):
                 policy.predict_action_chunk(batch)
         r["chunk_fp16"] = timeit(c16, device, it, wu)
+    if device.type == "cuda":
+        from lerobot.utils.constants import OBS_IMAGES
+        gbatch = dict(batch)
+        gbatch[OBS_IMAGES] = [batch["observation.images.top"]]
+        for tag, half in (("chunk_cudagraph_fp32", False), ("chunk_cudagraph_fp16", True)):
+            try:
+                r[tag] = timeit(cuda_graph(lambda: policy.model(gbatch), half), device, it, wu)
+            except Exception as e:
+                print(f"  act {tag}: not possible ({type(e).__name__}: {str(e)[:80]})")
     policy.reset()
     r["select_action"] = timeit(lambda: policy.select_action(batch), device, max(it, 2 * policy.config.n_action_steps), wu)
     r["gpu_peak_MB"] = gpu_mem_mb(device)
@@ -234,7 +270,8 @@ def main():
     for label, n_steps in (("loop_replan_every_step", 1), ("loop_chunk", policy.config.n_action_steps)):
         policy.config.n_action_steps = n_steps
         policy.reset()
-        parts = {"capture": [], "segmentation": [], "post": [], "policy": [], "total": []}
+        parts = {"capture": [], "segmentation": [], "post": [], "  post.diameter": [], "  post.compose": [],
+                 "  post.to_gpu": [], "policy": [], "total": []}
 
         def step(record=True):
             t0 = time.perf_counter()
@@ -244,16 +281,20 @@ def main():
             t2 = time.perf_counter()
             mask255 = m * 255.0
             d = diameter_mm(mask255)
+            ta = time.perf_counter()
             g = cv2.resize(f, (256, 256))[:, :, 0]
-            rgb = np.stack([g, mask255.astype(np.uint8), mask255.astype(np.uint8)], axis=2)
-            im = torch.from_numpy(rgb).float().div_(255.0).permute(2, 0, 1).unsqueeze(0).to(device)
+            m8 = mask255.astype(np.uint8)
+            rgb = np.ascontiguousarray(np.stack([g, m8, m8], axis=2))
+            tb = time.perf_counter()
+            im = torch.from_numpy(rgb).to(device).permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
             st = torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 5.0]], device=device)
+            sync(device)
             t3 = time.perf_counter()
             a = policy.select_action({"observation.images.top": im, "observation.state": st})
             a = a.cpu().numpy()                              # the action goes to the socket
             t4 = time.perf_counter()
             if record:
-                for k, v in zip(parts, (t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4 - t0)):
+                for k, v in zip(parts, (t1 - t0, t2 - t1, t3 - t2, ta - t2, tb - ta, t3 - tb, t4 - t3, t4 - t0)):
                     parts[k].append(v * 1000.0)
             return d, a
         for _ in range(wu):
@@ -275,20 +316,24 @@ def main():
         print(f"\n{name}  ({r['params_M']} M parameters, GPU peak {r['gpu_peak_MB']} MB)")
         line("Segmentator.get_segmented_mask", r["pipeline"])
         line("forward fp32", r["forward_fp32"])
-        if "forward_fp16" in r:
-            line("forward fp16 (autocast)", r["forward_fp16"])
+        for tag, lab in (("forward_fp16", "forward fp16 (autocast)"), ("forward_cudagraph_fp32", "forward CUDA graph fp32"),
+                         ("forward_cudagraph_fp16", "forward CUDA graph fp16")):
+            if tag in r:
+                line(lab, r[tag])
         line("diameter (cv2, CPU)", r["postprocess"])
     r = res["act"]
     print(f"\nACT  ({r['params_M']} M parameters, chunk {r['chunk_size']}, n_action_steps {r['n_action_steps']},"
           f" GPU peak {r['gpu_peak_MB']} MB)")
     line("predict_action_chunk fp32", r["chunk_fp32"])
-    if "chunk_fp16" in r:
-        line("predict_action_chunk fp16", r["chunk_fp16"])
+    for tag, lab in (("chunk_fp16", "predict_action_chunk fp16"), ("chunk_cudagraph_fp32", "chunk CUDA graph fp32"),
+                     ("chunk_cudagraph_fp16", "chunk CUDA graph fp16")):
+        if tag in r:
+            line(lab, r[tag])
     line("select_action (amortized)", r["select_action"])
     for label in ("loop_replan_every_step", "loop_chunk"):
         r = res[label]
         print(f"\nControl step, ACT n_action_steps = {r['n_action_steps']}")
-        for k in ("capture", "segmentation", "post", "policy", "total"):
+        for k in parts:
             line(k, r[k])
     print()
 
