@@ -264,7 +264,7 @@ int main()
     CanDevice can;
 
     std::cout << "CIAO" << std::endl;
-    if (!can.Open(CanDevice::DefaultInterface())){
+    if (!can.Open("can0")){
         std::cerr << "Errore apertura CAN\n";
         return -1;
     }

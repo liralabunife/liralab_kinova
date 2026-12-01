@@ -36,14 +36,18 @@ class CanDevice
         const char* e = std::getenv("FT_CAN_INTERFACE");
         return (e && *e) ? std::string(e) : std::string("can0");
     }
+    /* Force/torque transmission period set at Open [ms], 1..210 (STRAIN manual, CAN_CMD_SET_CANDATARATE) */
+    static constexpr int DATA_RATE_MS = 10;
+    /* Open: false if the interface is missing or the sensor does not answer within ~ANSWER_TIMEOUT_MS per command */
+    static constexpr int ANSWER_TIMEOUT_MS = 2000;
     bool Open(const std::string& interfaceName);
     bool Send(uint32_t id, uint8_t b0, uint8_t b1);
     int Receive();
     int ReceiveAllForceAndTorque();
-    void BlockTransmission();
-    void StartTransmission();
-    void SetDataRate(int dataRate);
-    void GetFullScale();
+    bool BlockTransmission();
+    bool StartTransmission();
+    bool SetDataRate(int dataRateMs);
+    bool GetFullScale();
     ~CanDevice();
     can_frame GetInFrame();
     bool IsWrenchReady();
@@ -54,6 +58,7 @@ class CanDevice
     void PrintCurrentTare();
 
     private: /* PRIVATE METHODS */
+    bool WaitAnswer(int wanted);              // Receive() until it returns 'wanted', at most ANSWER_TIMEOUT_MS
     void GetValues(unsigned short int *value);
     void PrintSuggestions();
 

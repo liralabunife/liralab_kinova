@@ -1,4 +1,7 @@
     #include "ftSenseHandler.hpp"
+    #include <algorithm>
+    #include <chrono>
+    #include <sys/time.h>
 
     bool CanDevice::Open(const std::string& interfaceName)
     {
@@ -18,14 +21,32 @@
 
         if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {PrintSuggestions(); return false;}
 
+        // reads wait at most 100 ms: a sensor that does not answer gives an error instead of a hang
+        struct timeval tv{0, 100000};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-        this->StartTransmission();
-        this->BlockTransmission();
-        this->GetFullScale();
-        this->SetDataRate(1000000);
-        this->StartTransmission();
-
+        bool ok = this->StartTransmission()
+               && this->BlockTransmission()
+               && this->GetFullScale()
+               && this->SetDataRate(DATA_RATE_MS)
+               && this->StartTransmission();
+        if (!ok)
+        {
+            std::cerr << "F/T sensor not answering on " << interfaceName
+                      << " (powered? cable? 120 ohm termination? 1 Mbit/s?)" << std::endl;
+            close(fd);
+            fd = -1;
+            return false;
+        }
         return true;
+    }
+
+    bool CanDevice::WaitAnswer(int wanted)
+    {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ANSWER_TIMEOUT_MS);
+        while (std::chrono::steady_clock::now() < deadline)
+            if (Receive() == wanted) return true;
+        return false;
     }
 
     bool CanDevice::Send(uint32_t id, uint8_t b0, uint8_t b1)
@@ -43,6 +64,7 @@
     {
         /* I Don't know wtf is this, just some ChatGPT stuff for rising a timeout error */
         bool result = read(fd, &in_frame, sizeof(in_frame)) > 0;
+        if (!result) return -1;                 // timeout (SO_RCVTIMEO) or error: no frame
         
         /* From now on is the previous Receive */
         switch (in_frame.can_id)
@@ -160,40 +182,28 @@
         return received ? 0 : 1;   // 0 = almeno un frame letto, 1 = nessun frame disponibile
     }
 
-    void CanDevice::BlockTransmission()
+    bool CanDevice::BlockTransmission()
     {
         Send(0x20D, 0x7, 0x1);
-
-        int returnValue = Receive();
-        //read pack untill the ack
-        while ((returnValue != 1))
-            returnValue = Receive();
+        return WaitAnswer(1);                   // read packets until the ack
     }
 
-    void CanDevice::StartTransmission()
+    bool CanDevice::StartTransmission()
     {
         Send(0x20D, 0x7, 0x0);
-        int returnValue = Receive();
-
-        //read pack untill the ack
-        while ((returnValue != 1))
-        {
-            returnValue = Receive();
-        }
+        return WaitAnswer(1);                   // read packets until the ack
     }
 
-    void CanDevice::SetDataRate(int dataRate)
+    bool CanDevice::SetDataRate(int dataRateMs)
     {
-        __u8 data_rate = (__u8)dataRate;
+        // period in ms, 1..210 (before it was called with 1000000: as a byte = 64 ms, ~15 Hz)
+        __u8 data_rate = (__u8)std::min(210, std::max(1, dataRateMs));
 
         Send(0x20D, 0x8, data_rate);
-        int returnValue = Receive();
-        //read pack untill the ack
-        while ((returnValue != 1))
-            returnValue = Receive();    
+        return WaitAnswer(1);
     }
 
-    void CanDevice::GetFullScale() {
+    bool CanDevice::GetFullScale() {
               
         __u8 B0,B1;
         int return_value;
@@ -209,15 +219,17 @@
 
             B0 = 0x18;
             Send(0x20D, B0, B1); 
-            return_value = Receive();
-            if (return_value < 0) 
+            if (!WaitAnswer(2))
+            {
                 std::cout << "Get Full Scale Error!\n";
+                return false;
+            }
             scales_vect[count] = in_value;
         }
 
         for(int i = 0; i <6; i++)
             std::cout << i << ":" << scales_vect[i] << std::endl;
-               
+        return true;
     }
 
     CanDevice::~CanDevice()

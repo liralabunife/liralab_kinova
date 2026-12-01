@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <stdexcept>
 #include <stdio.h>
 //#include <format>
 #include <vector>
@@ -106,7 +107,16 @@ DatasetRecorder::DatasetRecorder(const std::string folderName, KinovaLiralab::Ro
     // === OPEN CAN COMUNICATIONS ===
     forceSensor = new CanDevice();
 
-    if(!forceSensor->Open(CanDevice::DefaultInterface())) {std::cerr << "Cannot open CAN" << std::endl; return;}
+    if(!forceSensor->Open(CanDevice::DefaultInterface()))
+    {
+        // the state machine reports the error and goes back to START
+        if (_csvFile) fclose(_csvFile);
+        _csvFile = nullptr;
+        delete forceSensor;
+        forceSensor = nullptr;
+        _camera.release();
+        throw std::runtime_error("F/T sensor not answering on " + CanDevice::DefaultInterface());
+    }
 
     forceSensor->InitCompensation();
 

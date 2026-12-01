@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <stdexcept>
 #include <stdio.h>
 #include <fstream>
 #include <iostream>
@@ -49,7 +50,8 @@ ZForceControl::ZForceControl(KinovaLiralab::Robot* robot, CanDevice* forceSensor
 {
     _forceSensor = forceSensor;
 
-    if(!_forceSensor->Open(CanDevice::DefaultInterface())) {std::cerr << "Cannot open CAN" << std::endl; return;}
+    if(!_forceSensor->Open(CanDevice::DefaultInterface()))
+        throw std::runtime_error("F/T sensor not answering on " + CanDevice::DefaultInterface());   // -> START
 
     _forceSensor->InitCompensation();
     _lastTime = std::chrono::steady_clock::now();
