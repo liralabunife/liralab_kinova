@@ -50,6 +50,9 @@ services:
     network_mode: host      # TCP 5027 for the panel
     ipc: host
     privileged: true        # ultrasound capture card /dev/video*
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all          # GPU in the container (as docker run --gpus all)
+      - NVIDIA_DRIVER_CAPABILITIES=all
     init: true
     volumes:
       - ..:/aurovas/liralab_kinova
