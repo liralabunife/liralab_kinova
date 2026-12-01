@@ -63,7 +63,7 @@
         "docker"
       ],
       "oneshot": true,
-      "start": "docker exec aurovas ip link set pcan0 up type can bitrate 1000000",
+      "start": "docker exec aurovas sh -c 'ip link set pcan0 down 2>/dev/null; ip link set pcan0 up type can bitrate 1000000'",
       "stop": "docker exec aurovas ip link set pcan0 down",
       "check": "ip -br link show pcan0 2>/dev/null | awk '{print $2}' | grep -qE '^(UP|UNKNOWN)$'",
       "actions": [
