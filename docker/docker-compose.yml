@@ -58,6 +58,7 @@ services:
       - ..:/aurovas/liralab_kinova
       - ../../ACT:/aurovas/ACT
       - ../../models:/aurovas/models
+      - ../../datasets:/aurovas/datasets   # episode being recorded: live segmentation of its frames
       - /dev:/dev
       - /dev/shm:/dev/shm   # aurovas_echo.jpg, read by the panel
     command: python3 -u /aurovas/liralab_kinova/ml/ml_server.py --act-repo /aurovas/ACT --root /aurovas

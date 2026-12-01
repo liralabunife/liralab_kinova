@@ -203,6 +203,10 @@
         <div class="opt"><span class="k">samples</span>
           <div class="row" style="margin:0"><input id="samples" type="number" min="0" step="100" style="width:90px">
             <span class="dim">at 10 Hz, 0 = until SAVE EPISODE</span></div></div>
+        <div class="opt"><span class="k">subject</span>
+          <div class="seg"><button data-phantom="1">Phantom</button><button data-phantom="0">Patient</button></div></div>
+        <div id="nets-reg"></div>
+        <div class="note" id="reg-note"></div>
       </div>
 
       <div id="opts-force" hidden>
@@ -347,20 +351,15 @@ function renderMode() {
   setValue('fz-target', S.fz_target); $('fz-target').max = S.fz_max;
 
   document.querySelectorAll('[data-phantom]').forEach(b => {
-    b.classList.toggle('sel', (b.dataset.phantom === '1') === S.phantom); b.disabled = locked;
+    b.classList.toggle('sel', (b.dataset.phantom === '1') === S.phantom);
+    b.disabled = locked && S.cpp_state !== 'REGISTER_EPISODE';
   });
   if (S.app === 'FORCE') {
     const ctrls = S.apps.FORCE.controllers;
     setHTML('controllers', Object.entries(ctrls).map(([k, c]) =>
       `<button data-ctrl="${k}" class="${k===S.controller ? 'sel' : ''}" ${locked ? 'disabled' : ''}>${esc(c.label)}${c.ready ? '' : '<span class="tag">ML</span>'}</button>`).join(''));
     const ctrl = ctrls[S.controller];
-    setHTML('nets', ctrl.networks.map(nid => {
-      const n = S.networks[nid];
-      const opts = n.choices.map(c => `<option value="${esc(c.path)}" ${c.path===n.selected ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
-      return `<div class="opt"><span class="k">${esc(n.label)}</span>
-        <select data-net="${nid}" ${locked ? 'disabled' : ''}>${opts || '<option>no checkpoint</option>'}</select>
-        <div class="src" title="${esc(n.selected || '')}">${n.source === 'examples' ? 'example · ' : ''}${esc(n.selected || '')}</div></div>`;
-    }).join(''));
+    setHTML('nets', netsHTML(ctrl.networks, locked));
     let note, warn = !ctrl.ready;
     if (ctrl.todo) note = ctrl.todo;
     else if (ctrl.client === 'panel')
@@ -377,6 +376,14 @@ function renderMode() {
     $('ctrl-note').style.color = warn ? 'var(--warn)' : 'var(--dim)';
   }
 
+  if (S.app === 'REGISTER') {
+    setHTML('nets-reg', netsHTML(S.apps.REGISTER.networks, false));
+    const mlDev = S.devices.find(d => d.id === 'ml');
+    $('reg-note').textContent = !S.ml.connected
+      ? `Live segmentation while recording: start ${mlDev ? mlDev.name : 'the ML server'} (frames are saved without mask).`
+      : 'The newest recorded frame is segmented and shown (display only: frames are saved without mask).';
+  }
+
   if (S.app) {
     const byId = Object.fromEntries(S.devices.map(d => [d.id, d]));
     $('app-needs').innerHTML = 'Needs: ' + S.apps[S.app].needs.map(id => {
@@ -384,6 +391,16 @@ function renderMode() {
       return `<span style="color:var(--${d.state==='on' ? 'ok' : 'warn'})">${esc(d.name)}</span>`;
     }).join(' · ');
   } else $('app-needs').textContent = 'Choose what to run.';
+}
+
+function netsHTML(ids, locked) {
+  return ids.map(nid => {
+    const n = S.networks[nid];
+    const opts = n.choices.map(c => `<option value="${esc(c.path)}" ${c.path===n.selected ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
+    return `<div class="opt"><span class="k">${esc(n.label)}</span>
+      <select data-net="${nid}" ${locked ? 'disabled' : ''}>${opts || '<option>no checkpoint</option>'}</select>
+      <div class="src" title="${esc(n.selected || '')}">${n.source === 'examples' ? 'example · ' : ''}${esc(n.selected || '')}</div></div>`;
+  }).join('');
 }
 
 function renderBar() {
@@ -505,7 +522,7 @@ function drawEcho() {
   if (!on) {
     off.style.display = 'flex';
     off.textContent = !S || !S.echo.online ? 'Ultrasound off'
-                    : 'Ultrasound connected · live image in the panel: next step (the C++ recorder uses the capture device)';
+                    : (S.ml.connected ? 'Image shown during HAND GUIDANCE (force control) and while recording episodes' : 'Start ML (GPU) to see the segmented ultrasound image');
     eg.clearRect(0, 0, echo.width, echo.height);
     return setTimeout(() => requestAnimationFrame(drawEcho), 300);
   }
@@ -568,7 +585,9 @@ function drawMlEcho() {          // image segmented by the ML server (ROI 256x25
     }
   } else {
     off.style.display = 'flex';
-    off.textContent = S.ml.state === 'loading' ? 'Loading the networks and the image source...' : 'Waiting for the ultrasound image...';
+    off.textContent = S.ml.state === 'loading' ? 'Loading the networks...'
+                    : S.ml.state === 'watching' ? 'Live segmentation: the first frames appear when RECORD starts'
+                    : 'Waiting for the ultrasound image...';
   }
   setTimeout(() => requestAnimationFrame(drawEcho), 80);
 }

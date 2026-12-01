@@ -336,6 +336,7 @@ class MlLink:
                 with self.lock:
                     self.sock, self.file, self.connected = s, s.makefile("rb"), True
                 self.panel.log(f"Connected to the ML server ({self.host}:{self.port})")
+                self.panel.on_ml_connect()
             elif self.connected and not want:
                 self.close()
             elif self.connected and not self.lock.locked():
@@ -534,7 +535,7 @@ class Panel:
         cpp = cfg.get("cpp", {})
         self.loop_hz = float(cpp.get("loop_hz", 10))
         self.fz_max = float(cfg.get("force_max", 12.0))
-        self.datasets_dir = expand(cfg.get("datasets_dir", "{repo}/../datasets"))
+        self.datasets_dir = os.path.normpath(expand(cfg.get("datasets_dir", "{repo}/../datasets")))
 
         # selection on the page
         self.app = None
@@ -728,6 +729,8 @@ class Panel:
                 self.ml_release()
                 if prev == "REGISTER_EPISODE":
                     self.dataset = self.new_dataset_name()
+            if rest == "REGISTER_EPISODE":
+                self.ml_watch()
             if rest == "Z_FORCE_CONTROL" and prev == "RECOVERY":
                 self.awaiting_reply = False
             self.log(f"C++ state: {rest}")
@@ -794,6 +797,31 @@ class Panel:
                     break
             self.ml_loading = False
         threading.Thread(target=work, daemon=True).start()
+
+    def ml_watch(self):
+        """Episode recording: the ML server shows the newest frame written by the C++, segmented (display only)."""
+        if not self.ml.connected or self.ml_loading:
+            return
+        cfg = {"host_root": ROOT, "folder": os.path.join(self.datasets_dir, self.dataset, "image"),
+               "seg": self.selected.get("seg_aorta"),
+               "seg_model": self.networks.get("seg_aorta", {}).get("model", "HarDMSEG")}
+        self.ml_loading = True
+
+        def work():
+            self.ml_state, self.ml_info = "loading", "loading..."
+            reply = self.ml.request("WATCH " + json.dumps(cfg), timeout=300) or "ERROR no ML server"
+            ok = reply.startswith("OK")
+            self.ml_state, self.ml_info = ("watching" if ok else "error"), reply[3:] if ok else reply[6:]
+            self.ml_key = None
+            self.log(f"ML: {self.ml_info}" if ok else f"ML (live segmentation): {self.ml_info}", "info" if ok else "warn")
+            self.ml_loading = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_ml_connect(self):
+        if self.cpp_state == "REGISTER_EPISODE":
+            self.ml_watch()
+        elif self.cpp_state == "Z_FORCE_CONTROL" and not self.loop_active:
+            self.ml_load()
 
     def ml_release(self):
         """Back in START: free the image source (the C++ recorder may need the capture card)."""
@@ -951,7 +979,8 @@ class Panel:
                 self.fz_target = min(max(fz, 0.0), self.fz_max)
                 self.log(f"Target force {self.fz_target:.1f} N")
             locked = self.phase() not in (OFFLINE, IDLE, READY, HAND)      # options can change until START
-            if locked and any(k in a for k in ("phantom", "controller", "network", "samples")):
+            display_only = self.cpp_state == "REGISTER_EPISODE" and set(a) <= {"name", "phantom", "network", "path"}
+            if locked and not display_only and any(k in a for k in ("phantom", "controller", "network", "samples")):
                 return {"ok": False, "msg": "Not while running"}
             if busy and "dataset" in a:
                 return {"ok": False, "msg": "The dataset is already open: STOP to change its name"}
@@ -978,6 +1007,8 @@ class Panel:
             if self.phase() == HAND and self.cpp_state == "Z_FORCE_CONTROL" and \
                     any(k in a for k in ("phantom", "controller", "network")):
                 self.ml_load()                               # networks changed during hand guidance
+            if self.cpp_state == "REGISTER_EPISODE" and any(k in a for k in ("phantom", "network")):
+                self.ml_watch()
             return {"ok": True}
 
         if name == "rescan":
@@ -1103,7 +1134,7 @@ class Panel:
             "cpp_state": self.cpp_state,
             "hint": self.hint(),
             "app": self.app,
-            "apps": {k: {"label": v["label"], "needs": v["needs"],
+            "apps": {k: {"label": v["label"], "needs": v["needs"], "networks": v.get("networks", []),
                          "controllers": {c: {"label": cv["label"], "networks": cv.get("networks", []),
                                              "client": cv.get("client"), "todo": cv.get("todo"),
                                              "ready": not cv.get("todo") and (cv.get("client") == "panel" or (
@@ -1125,9 +1156,9 @@ class Panel:
             "robot": {"tip": self.tip if fresh else None, "box": self.box,
                       "box_status": self.box_status() if fresh else None},
             "force": {"wrench": self.wrench if ph in (RUNNING, PAUSED) else None},
-            "echo": {"source": "mock" if self.mock else "ml" if self.ml_state in ("loading", "ready") else "none",
+            "echo": {"source": "mock" if self.mock else "ml" if self.ml_state in ("loading", "ready", "watching") else "none",
                      "online": bool(self.devices.get("echo") and self.devices["echo"].state == "on")
-                               or self.ml_state in ("loading", "ready")},
+                               or self.ml_state in ("loading", "ready", "watching")},
             "ml": {"connected": self.ml.connected, "state": self.ml_state, "info": self.ml_info,
                    "last": self.ml_last if ph in (RUNNING, PAUSED) else None,
                    "need": int(self.ml_cfg.get("params", {}).get("frames_to_success", 10))},

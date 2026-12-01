@@ -20,6 +20,9 @@ Protocol: TCP, one text line per message (port 5027).
   STEP v0;...;v14              -> ACTION x;y;z;fz;diameter_mm;step_ms;frames_ok;done | ERROR
   END                          -> OK                            end of the run (preview again)
   UNLOAD                       -> OK                            release the image source (the C++ recorder needs it)
+  WATCH {json}                 -> OK <text> | ERROR <text>     episode recording: segment the newest image the C++
+                                                                writes in {"folder"} (as liralab_realtime_folder_inference.py),
+                                                                display only, nothing is saved; {"seg", "seg_model"} as LOAD
 
 The latest image (with mask and circle) is written as JPEG to <frames>/aurovas_echo.jpg (and _raw.jpg), shown by the panel.
 
@@ -257,7 +260,8 @@ class Server:
         self.seg = self.policy = self.source = None
         self.p = dict(DEFAULTS)
         self.running = False                     # BEGIN .. END
-        self.view = None                         # (roi_bgr, mask, circle, diameter) for the JPEG writer
+        self.view = None                         # (image_bgr, mask 256x256, circle, diameter) for the JPEG writer
+        self.watch_dir, self.watch_shown = None, None
         self.view_seq = 0
         self.view_cond = threading.Condition()
         self.out = os.path.join(args.frames, "aurovas_echo.jpg")
@@ -283,19 +287,8 @@ class Server:
         msgs = []
         t0 = time.time()
 
-        seg_path, kind = self.path(cfg.get("seg") or ""), cfg.get("seg_model", "HarDMSEG")
-        if not seg_path:
-            raise ValueError("no segmentation checkpoint")
-        if seg_path != "random" and not os.path.isfile(seg_path):
-            raise FileNotFoundError(f"segmentation checkpoint not found: {seg_path}")
-        key = (seg_path, kind)
-        with self.gpu:
-            if key not in self.seg_cache:
-                self.seg_cache.clear()           # one at a time: the GPU memory is shared with the CPU
-                torch.cuda.empty_cache() if self.device.type == "cuda" else None
-                self.seg_cache[key] = Seg(seg_path, kind, self.device, self.tmp, not self.args.no_graph)
-            self.seg = self.seg_cache[key]
-        msgs.append(f"segmentation {os.path.basename(seg_path)} ({kind}{', CUDA graph' if self.seg.graph else ''})")
+        self.watch_dir = None
+        msgs.append(self.load_seg(cfg))
 
         pol = self.path(cfg.get("policy") or "")
         self.policy = None
@@ -346,8 +339,47 @@ class Server:
         msgs.append(f"{time.time() - t0:.1f} s")
         return "; ".join(msgs)
 
+    def load_seg(self, cfg):
+        seg_path, kind = self.path(cfg.get("seg") or ""), cfg.get("seg_model", "HarDMSEG")
+        if not seg_path:
+            raise ValueError("no segmentation checkpoint")
+        if seg_path != "random" and not os.path.isfile(seg_path):
+            raise FileNotFoundError(f"segmentation checkpoint not found: {seg_path}")
+        key = (seg_path, kind)
+        with self.gpu:
+            if key not in self.seg_cache:
+                self.seg_cache.clear()           # one at a time: the GPU memory is shared with the CPU
+                torch.cuda.empty_cache() if self.device.type == "cuda" else None
+                self.seg_cache[key] = Seg(seg_path, kind, self.device, self.tmp, not self.args.no_graph)
+            self.seg = self.seg_cache[key]
+        return f"segmentation {os.path.basename(seg_path)} ({kind}{', CUDA graph' if self.seg.graph else ''})"
+
+    def watch(self, cfg):
+        """Episode recording: the C++ owns the capture card and writes <folder>/img_N.png at 10 Hz."""
+        if cfg.get("host_root"):
+            self.args.host_root = cfg["host_root"]
+        self.unload()
+        msg = self.load_seg(cfg)
+        folder = self.path(cfg.get("folder") or "")
+        if not folder:
+            raise ValueError("no folder")
+        self.watch_dir, self.watch_shown = folder, None
+        return f"{msg}; showing the newest image of {folder}"
+
+    def newest_png(self):
+        """Second newest img_N.png (the newest may still be being written), by index N."""
+        try:
+            idx = [int(e.name[4:-4]) for e in os.scandir(self.watch_dir)
+                   if e.name.startswith("img_") and e.name.endswith(".png") and e.name[4:-4].isdigit()]
+        except OSError:
+            return None
+        if len(idx) < 2:
+            return None
+        return os.path.join(self.watch_dir, f"img_{sorted(idx)[-2]}.png")
+
     def unload(self):
         self.end()
+        self.watch_dir = None
         if self.source:
             self.source.close()
             self.source = None
@@ -428,7 +460,23 @@ class Server:
         """While loaded and not running: segment the latest frame a few times per second (probe positioning)."""
         last = -1
         while True:
-            time.sleep(0.15)
+            time.sleep(0.1 if self.watch_dir else 0.15)
+            if self.watch_dir and self.seg:
+                try:
+                    name = self.newest_png()
+                    if name and name != self.watch_shown:
+                        img = cv2.imread(name)
+                        if img is not None:
+                            self.watch_shown = name
+                            with self.gpu:
+                                mask255 = (self.seg.mask(img) * 255.0).astype(np.uint8)
+                            # whole C++ ROI, as the folder script: the diameter calibration does not apply here
+                            _, circle = diameter_mm(mask255, 1.0)
+                            self.publish(img, mask255, circle, None, os.path.basename(name))
+                except Exception as e:
+                    log("watch:", e)
+                    time.sleep(1)
+                continue
             if self.running or not self.source or not self.seg:
                 continue
             try:
@@ -443,9 +491,9 @@ class Server:
                 log("preview:", e)
                 time.sleep(1)
 
-    def publish(self, roi, mask255, circle, d):
+    def publish(self, img, mask255, circle, d, label=None):
         with self.view_cond:
-            self.view = (roi, mask255, circle, d, self.running)
+            self.view = (img, mask255, circle, d, self.running, label)
             self.view_seq += 1
             self.view_cond.notify()
 
@@ -456,21 +504,28 @@ class Server:
             with self.view_cond:
                 while self.view_seq == seq:
                     self.view_cond.wait()
-                seq, (roi, mask, circle, d, running) = self.view_seq, self.view
+                seq, (img, mask, circle, d, running, label) = self.view_seq, self.view
             try:
-                raw = cv2.resize(roi, (512, 512), interpolation=cv2.INTER_LINEAR)
+                h, w = img.shape[:2]
+                k = 512.0 / max(h, w) if h == w else 768.0 / max(h, w)
+                W, H = int(round(w * k)), int(round(h * k))
+                raw = cv2.resize(img, (W, H), interpolation=cv2.INTER_LINEAR)
                 vis = raw.copy()
-                m = cv2.resize(mask, (512, 512), interpolation=cv2.INTER_NEAREST) > 0
+                m = cv2.resize(mask, (W, H), interpolation=cv2.INTER_NEAREST) > 0
                 green = np.zeros_like(vis)
                 green[:, :, 1] = 255
                 vis[m] = cv2.addWeighted(vis, 0.6, green, 0.4, 0)[m]
+                sx, sy = W / mask.shape[1], H / mask.shape[0]
                 if circle:
-                    cx, cy, r = (c * 2 for c in circle)
-                    cv2.circle(vis, (cx, cy), r, (34, 153, 210), 2)
+                    cx, cy = int(circle[0] * sx), int(circle[1] * sy)
+                    cv2.circle(vis, (cx, cy), int(circle[2] * (sx + sy) / 2), (34, 153, 210), 2)
                     cv2.drawMarker(vis, (cx, cy), (34, 153, 210), cv2.MARKER_CROSS, 16, 2)
-                ok = d > self.p["min_diameter"]
-                txt = f"diameter {d:.1f} mm" if d > 0 else "no single area"
-                cv2.putText(vis, txt, (12, 498), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (80, 185, 63) if ok else (200, 200, 200), 2)
+                if d is None:
+                    ok, txt = False, f"recording {label}" if label else ""
+                else:
+                    ok = d > self.p["min_diameter"]
+                    txt = f"diameter {d:.1f} mm" if d > 0 else "no single area"
+                cv2.putText(vis, txt, (12, H - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (80, 185, 63) if ok else (200, 200, 200), 2)
                 for img, name in ((vis, self.out), (raw, self.out.replace(".jpg", "_raw.jpg"))):
                     ok_, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
                     tmp = name + ".tmp"
@@ -492,6 +547,8 @@ class Server:
                 return "PONG"
             if cmd == "LOAD":
                 return "OK " + self.load(json.loads(arg))
+            if cmd == "WATCH":
+                return "OK " + self.watch(json.loads(arg))
             if cmd == "UNLOAD":
                 self.unload()
                 return "OK"
