@@ -1,0 +1,19 @@
+#!/bin/bash
+# F/T sensor test on the CAN bus: start the transmission (0x20D 07 00), count force/torque frames (0x3DA/0x3DB) for 1 s.
+# Exit 0 = the sensor answers. Not while the C++ is using the sensor.
+IF=${FT_CAN_INTERFACE:-can0}
+if ! ip link show "$IF" >/dev/null 2>&1; then echo "$IF: no such interface (PCAN plugged in? peak_usb driver?)"; exit 2; fi
+if pgrep -f liralab_state_machine >/dev/null; then echo "the C++ is running: not testing (it owns the sensor)"; exit 3; fi
+ip link show "$IF" | grep -q "state UP\|,UP" || { echo "$IF is down: start the F/T sensor first"; exit 2; }
+T=$(mktemp)
+timeout 1.5 candump -L "$IF" > "$T" & sleep 0.2
+cansend "$IF" 20D#0700
+wait
+F=$(grep -c " 3DA#" "$T"); Tq=$(grep -c " 3DB#" "$T"); A=$(grep -c " 2D0#" "$T")
+ST=$(ip -d link show "$IF" | grep -o "state [A-Z-]* (berr-counter tx [0-9]* rx [0-9]*)")
+rm -f "$T"
+echo "$IF: $F force + $Tq torque frames in ~1.3 s, ack frames $A; $ST"
+if [ "$F" -gt 0 ]; then echo "F/T sensor OK"; exit 0; fi
+echo "F/T sensor NOT answering: is it powered? CAN_H/CAN_L wired, 120 ohm termination?"
+ip link set "$IF" down; ip link set "$IF" up type can bitrate 1000000   # clear the error state
+exit 1

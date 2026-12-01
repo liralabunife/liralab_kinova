@@ -213,7 +213,7 @@ int main(int argc, char **argv)
         // ---------- Connect CAN
         if(useForceSensor)
         {
-            if(!forceSensor->Open("can0")) {std::cout << "Cannot open CAN\n" << std::endl;return -1;}
+            if(!forceSensor->Open(CanDevice::DefaultInterface())) {std::cout << "Cannot open CAN\n" << std::endl;return -1;}
             else std::cout << "CAN Opened\n" << std::endl;
             forceSensor->InitCompensation();
         }

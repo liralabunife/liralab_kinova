@@ -17,8 +17,8 @@ services:
     container_name: aurovas
     build: .
     runtime: nvidia
-    network_mode: host      # TCP/UDP with the Kinova, CAN interface can0, panel on localhost:5026
-    privileged: true        # can0 up/down, ultrasound capture, RealSense
+    network_mode: host      # TCP/UDP with the Kinova, CAN interface pcan0, panel on localhost:5026
+    privileged: true        # pcan0 up/down, ultrasound capture, RealSense
     init: true
     stdin_open: true
     tty: true
@@ -27,6 +27,7 @@ services:
       # DDS only inside this Jetson (as the students' containers): the KELO and the lab container are not seen
       - CYCLONEDDS_URI=<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="lo" multicast="false"/></Interfaces><AllowMulticast>false</AllowMulticast></General><Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>120</MaxAutoParticipantIndex><Peers><Peer address="localhost"/></Peers></Discovery></Domain></CycloneDDS>
       - KINOVA_IP=192.168.1.10
+      - FT_CAN_INTERFACE=pcan0   # PCAN-USB of the F/T sensor (udev name, docker/jetson/80-pcan.rules); can0 = Jetson CAN
     volumes:
       - ws:/root/ws                                   # build/ install/ kept between restarts
       - ..:/root/ws/src/liralab_kinova                 # this repository

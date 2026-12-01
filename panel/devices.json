@@ -54,14 +54,20 @@
     {
       "id": "ft",
       "name": "F/T sensor",
-      "detail": "CAN can0, 1 Mbit/s",
+      "detail": "PCAN-USB pcan0, CAN 1 Mbit/s",
       "requires": [
         "docker"
       ],
       "oneshot": true,
-      "start": "docker exec aurovas ip link set can0 up type can bitrate 1000000",
-      "stop": "docker exec aurovas ip link set can0 down",
-      "check": "ip -br link show can0 2>/dev/null | awk '{print $2}' | grep -qE '^(UP|UNKNOWN)$'"
+      "start": "docker exec aurovas ip link set pcan0 up type can bitrate 1000000",
+      "stop": "docker exec aurovas ip link set pcan0 down",
+      "check": "ip -br link show pcan0 2>/dev/null | awk '{print $2}' | grep -qE '^(UP|UNKNOWN)$'",
+      "actions": [
+        {
+          "label": "Test sensor",
+          "cmd": "docker exec aurovas /root/ws/src/liralab_kinova/docker/bin/ft-test"
+        }
+      ]
     },
     {
       "id": "realsense",

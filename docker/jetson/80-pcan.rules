@@ -1,0 +1,3 @@
+# PCAN-USB (F/T sensor) always as "pcan0": the Jetson's own CAN controller (mttcan) is can0.
+# Install: sudo cp docker/jetson/80-pcan.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+SUBSYSTEM=="net", ACTION=="add", DRIVERS=="peak_usb", NAME="pcan0"

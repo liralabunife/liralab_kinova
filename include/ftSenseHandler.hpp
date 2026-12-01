@@ -1,6 +1,8 @@
 #pragma once
 #include <iostream>
 #include <cstring>
+#include <cstdlib>
+#include <string>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/socket.h>
@@ -27,6 +29,13 @@
 class CanDevice
 {
     public: /* PUBLIC METHODS */
+    /* CAN interface of the F/T sensor: $FT_CAN_INTERFACE, default "can0" (on the Jetson the PCAN-USB is "pcan0",
+       can0 there is the Jetson's own CAN controller) */
+    static std::string DefaultInterface()
+    {
+        const char* e = std::getenv("FT_CAN_INTERFACE");
+        return (e && *e) ? std::string(e) : std::string("can0");
+    }
     bool Open(const std::string& interfaceName);
     bool Send(uint32_t id, uint8_t b0, uint8_t b1);
     int Receive();

@@ -49,7 +49,7 @@ ZForceControl::ZForceControl(KinovaLiralab::Robot* robot, CanDevice* forceSensor
 {
     _forceSensor = forceSensor;
 
-    if(!_forceSensor->Open("can0")) {std::cerr << "Cannot open CAN" << std::endl; return;}
+    if(!_forceSensor->Open(CanDevice::DefaultInterface())) {std::cerr << "Cannot open CAN" << std::endl; return;}
 
     _forceSensor->InitCompensation();
     _lastTime = std::chrono::steady_clock::now();

@@ -106,7 +106,7 @@ DatasetRecorder::DatasetRecorder(const std::string folderName, KinovaLiralab::Ro
     // === OPEN CAN COMUNICATIONS ===
     forceSensor = new CanDevice();
 
-    if(!forceSensor->Open("can0")) {std::cerr << "Cannot open CAN" << std::endl; return;}
+    if(!forceSensor->Open(CanDevice::DefaultInterface())) {std::cerr << "Cannot open CAN" << std::endl; return;}
 
     forceSensor->InitCompensation();
 
