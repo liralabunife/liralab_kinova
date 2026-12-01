@@ -1,9 +1,24 @@
 {
-  "_comment": "Panel configuration. {repo} = this repository. devices: shown in the Devices card; in --real mode 'start' runs (kept as a process unless 'oneshot'), 'stop' (optional) runs to stop it, 'check' (exit 0 = on; '@cpp' = panel connected to the state machine) is polled every 2 s, 'requires' must be on first, 'actions' are extra one-shot buttons. apps: the two blocks of the C++ state machine; a controller with client 'panel' is run by the panel itself. networks: checkpoints found with 'glob' ('examples' when nothing is found or in simulation).",
-
-  "cpp": { "host": "127.0.0.1", "port": 5026, "loop_hz": 10 },
+  "_comment": "Panel configuration. {repo} = this repository, {root} = the Aurovas folder that contains it (ACT, datasets, models). devices: shown in the Devices card; in --real mode 'start' runs (kept as a process unless 'oneshot'), 'stop' (optional) runs to stop it, 'check' (exit 0 = on; '@cpp' / '@ml' = panel connected to the state machine / ML server) is polled every 2 s, 'requires' must be on first, 'actions' are extra one-shot buttons. apps: the two blocks of the C++ state machine; a controller with client 'panel' is run by the panel, with client 'ml' by the ML server (ml/ml_server.py); 'todo' = not available yet. networks: choices found with 'glob' ('examples' when nothing is found or in simulation), 'random' adds random weights with --sim-robot (timing tests). ml.params: the constants of ACT/liralab/liralab_GUI.py.",
+  "cpp": {
+    "host": "127.0.0.1",
+    "port": 5026,
+    "loop_hz": 10
+  },
   "datasets_dir": "{repo}/../datasets",
-
+  "ml": {
+    "host": "127.0.0.1",
+    "port": 5027,
+    "frames": "/dev/shm",
+    "params": {
+      "roi": [199, 59, 256, 256],
+      "pixel_to_mm": 0.5556,
+      "min_diameter": 9.0,
+      "frames_to_success": 10,
+      "force_limit": 12.0,
+      "lowpass_hz": 0.5
+    }
+  },
   "devices": [
     {
       "id": "docker",
@@ -14,15 +29,23 @@
       "stop": "docker compose -f {repo}/docker/docker-compose.yml stop",
       "check": "docker inspect -f '{{.State.Running}}' aurovas 2>/dev/null | grep -qx true",
       "actions": [
-        { "label": "Build C++", "cmd": "docker exec aurovas aurovas-build" },
-        { "label": "Build image", "cmd": "docker compose -f {repo}/docker/docker-compose.yml build" }
+        {
+          "label": "Build C++",
+          "cmd": "docker exec aurovas aurovas-build"
+        },
+        {
+          "label": "Build image",
+          "cmd": "docker compose -f {repo}/docker/docker-compose.yml build"
+        }
       ]
     },
     {
       "id": "kinova",
       "name": "Kinova Gen3",
       "detail": "C++ state machine (liralab_state_machine, TCP :5026)",
-      "requires": ["docker"],
+      "requires": [
+        "docker"
+      ],
       "start": "docker exec aurovas aurovas-run",
       "stop": "docker exec aurovas aurovas-stop",
       "check": "@cpp",
@@ -32,7 +55,9 @@
       "id": "ft",
       "name": "F/T sensor",
       "detail": "CAN can0, 1 Mbit/s",
-      "requires": ["docker"],
+      "requires": [
+        "docker"
+      ],
       "oneshot": true,
       "start": "docker exec aurovas ip link set can0 up type can bitrate 1000000",
       "stop": "docker exec aurovas ip link set can0 down",
@@ -42,7 +67,9 @@
       "id": "realsense",
       "name": "RealSense",
       "detail": "ros2 realsense2_camera in the container",
-      "requires": ["docker"],
+      "requires": [
+        "docker"
+      ],
       "start": "docker exec aurovas camera",
       "stop": "docker exec aurovas pkill -INT -f realsense2_camera"
     },
@@ -51,51 +78,118 @@
       "name": "Ultrasound",
       "detail": "video capture /dev/video*",
       "check": "ls /dev/video* >/dev/null 2>&1"
+    },
+    {
+      "id": "ml",
+      "name": "ML (GPU)",
+      "detail": "segmentation + ACT policy, container aurovas-ml, TCP :5027",
+      "start": "docker compose -f {repo}/docker/docker-compose.yml --profile ml up ml",
+      "stop": "docker compose -f {repo}/docker/docker-compose.yml --profile ml stop ml",
+      "check": "@ml",
+      "actions": [
+        {
+          "label": "Build image",
+          "cmd": "docker compose -f {repo}/docker/docker-compose.yml --profile ml build ml"
+        }
+      ]
     }
   ],
-
   "apps": {
     "REGISTER": {
       "label": "Register episode",
-      "needs": ["kinova", "ft", "echo"]
+      "needs": [
+        "kinova",
+        "ft",
+        "echo"
+      ]
     },
     "FORCE": {
       "label": "Force control",
-      "needs": ["kinova", "ft"],
+      "needs": [
+        "kinova",
+        "ft"
+      ],
       "controllers": {
-        "hold":   { "label": "Constant force", "client": "panel", "networks": [] },
-        "grid":   { "label": "Grid search",    "client": "ml",    "networks": ["seg_aorta"] },
-        "policy": { "label": "Policy (IL)",    "client": "ml",    "networks": ["seg_aorta", "policy"] }
+        "hold": {
+          "label": "Constant force",
+          "client": "panel",
+          "networks": []
+        },
+        "grid": {
+          "label": "Grid search",
+          "client": "ml",
+          "networks": [
+            "seg_aorta"
+          ],
+          "todo": "Grid search needs a GRID state in the C++ state machine (MEASURE steps): not done yet"
+        },
+        "policy": {
+          "label": "Policy (IL)",
+          "client": "ml",
+          "needs": [
+            "ml"
+          ],
+          "networks": [
+            "source",
+            "seg_aorta",
+            "policy"
+          ]
+        }
       }
     }
   },
-
   "networks": {
+    "source": {
+      "label": "Image source",
+      "glob": [
+        "/dev/video[0-9]*",
+        "{root}/ACT/*.mp4",
+        "{root}/models/videos/*.mp4"
+      ],
+      "default": "video0",
+      "default_sim": "VideoAorta.mp4",
+      "examples": [
+        "/dev/video0",
+        "{root}/ACT/VideoAorta.mp4"
+      ]
+    },
     "seg_aorta": {
       "label": "Segmentation",
-      "glob": "/home/legion/PycharmProjects/ACT/ACT_refactor/segmentation_models/hardsmeg/*.pth",
+      "glob": [
+        "{root}/models/seg_aorta/*.pth",
+        "/home/legion/PycharmProjects/ACT/ACT_refactor/segmentation_models/hardsmeg/*.pth"
+      ],
       "default": "HarD-MSEG-best_v3.pth",
       "default_phantom": "HarD-MSEG-best_PHANTOM_v2.pth",
       "examples": [
         "/home/legion/PycharmProjects/ACT/ACT_refactor/segmentation_models/hardsmeg/HarD-MSEG-best_v3.pth",
         "/home/legion/PycharmProjects/ACT/ACT_refactor/segmentation_models/hardsmeg/HarD-MSEG-best_v2.pth",
         "/home/legion/PycharmProjects/ACT/ACT_refactor/segmentation_models/hardsmeg/HarD-MSEG-best_PHANTOM_v2.pth"
-      ]
+      ],
+      "model": "HarDMSEG",
+      "random": true
     },
     "policy": {
       "label": "Policy",
-      "glob": "/home/legion/PycharmProjects/lerobot/outputs/train/*/checkpoints/*/pretrained_model",
+      "glob": [
+        "{root}/models/policy/**/pretrained_model",
+        "/home/legion/PycharmProjects/lerobot/outputs/train/*/checkpoints/*/pretrained_model"
+      ],
       "default": "AAA_13/checkpoints/100000/pretrained_model",
       "examples": [
         "/home/legion/PycharmProjects/lerobot/outputs/train/AAA_13/checkpoints/100000/pretrained_model",
         "/home/legion/PycharmProjects/lerobot/outputs/train/AAA_13/checkpoints/060000/pretrained_model",
         "/home/legion/PycharmProjects/lerobot/outputs/train/AAA_diffusion_02/checkpoints/080000/pretrained_model",
         "/home/legion/PycharmProjects/lerobot/outputs/train/AAA_smolvla_01/checkpoints/040000/pretrained_model"
-      ]
+      ],
+      "random": true
     }
   },
-
-  "safety_box": { "x": [0.18, 0.54], "y": [-0.30, 0.22], "z": [0.30, 0.63] },
+  "safety_box": {
+    "x": [0.18, 0.54],
+    "y": [-0.3, 0.22],
+    "z": [0.3, 0.63]
+  },
   "force_target": 5.0,
   "force_max": 12.0
 }

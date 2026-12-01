@@ -5,12 +5,14 @@ Standard library only. Serves index.html and a small JSON API:
   GET  /api/state?since=<log id>   panel state + new log lines
   POST /api/action {"name": ..., ...}
 
-The panel is the client of liralab_state_machine (TCP, see PROTOCOL.md). In force control with the
-"Constant force" controller the panel itself answers the lock-step loop: TARGET x0;y0;z;fz at loop_hz,
-x0/y0 = where the probe was when RUN was sent, fz = the target force set on the page.
+The panel is the client of liralab_state_machine (TCP, see PROTOCOL.md) and answers its lock-step force loop:
+  Constant force  TARGET x0;y0;z;fz at loop_hz, x0/y0 = where the probe was at START, fz = target force on the page
+  Policy (IL)     one STEP to the ML server (ml/ml_server.py, TCP 5027: segmentation + ACT) per loop step, its
+                  action is sent as TARGET (at most loop_hz); the run ends when the aorta is found
 
   python3 panel/panel.py                         # simulation (a fake state machine), http://127.0.0.1:8095
   python3 panel/panel.py --real --host 0.0.0.0   # on the Jetson: runs the device commands of devices.json
+  python3 panel/panel.py --real --sim-robot      # real devices and ML, simulated Kinova and F/T (tests without robot)
 """
 
 import argparse
@@ -31,6 +33,7 @@ from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
+ROOT = os.path.dirname(REPO)          # the Aurovas folder: liralab_kinova, ACT, datasets, models
 
 # Phases shown on the page (the C++ state plus what the panel knows about it)
 OFFLINE = "OFFLINE"            # no link to the state machine
@@ -45,7 +48,7 @@ RECOVERY = "RECOVERY"
 
 
 def expand(cmd):
-    return cmd.replace("{repo}", REPO) if cmd else cmd
+    return cmd.replace("{repo}", REPO).replace("{root}", ROOT) if cmd else cmd
 
 
 # ============================================================================ devices
@@ -54,7 +57,7 @@ class Device:
 
     start    command; long-running (kept as a process) unless "oneshot": true
     stop     optional command; otherwise the start process gets SIGINT, then SIGTERM
-    check    optional command (exit 0 = on), "@cpp" = the panel is connected to the state machine
+    check    optional command (exit 0 = on), "@cpp" / "@ml" = the panel is connected to the state machine / ML server
     requires ids of devices that must be on first
     actions  extra one-shot buttons [{"label", "cmd"}]
     quiet    optional regex: output lines of the process not copied to the log (per-step prints)
@@ -77,11 +80,18 @@ class Device:
         self.proc = None
         self.busy = False          # a start/stop/action command is running
         self.t_change = 0.0
+        self.sim = panel.mock or (panel.sim_robot and self.id in ("kinova", "ft"))   # simulated: nothing is run
 
     def as_dict(self):
         return {"id": self.id, "name": self.name, "detail": self.detail, "state": self.state, "info": self.info,
-                "can_start": bool(self.start_cmd) or bool(self.check_cmd), "busy": self.busy,
+                "can_start": bool(self.start_cmd) or bool(self.check_cmd), "busy": self.busy, "sim": self.sim,
                 "actions": [a["label"] for a in self.actions], "requires": self.requires}
+
+    def start(self):
+        (self.mock_start if self.sim else self.real_start)()
+
+    def stop(self):
+        (self.mock_stop if self.sim else self.real_stop)()
 
     def set(self, state, info=None):
         if state != self.state:
@@ -128,6 +138,8 @@ class Device:
             return None
         if self.check_cmd == "@cpp":
             return self.panel.link.connected
+        if self.check_cmd == "@ml":
+            return self.panel.ml.connected
         try:
             return subprocess.run(self.check_cmd, shell=True, capture_output=True, timeout=5).returncode == 0
         except subprocess.TimeoutExpired:
@@ -190,7 +202,7 @@ class Device:
                     pass
             self.proc = None
             self.busy = False
-            ok = self.check() if self.check_cmd and self.check_cmd != "@cpp" else False
+            ok = self.check() if self.check_cmd and not self.check_cmd.startswith("@") else False
             self.set("on" if ok else "off", "still running" if ok else "")
             self.panel.log(f"{self.name}: {'still on' if ok else 'off'}", "warn" if ok else "info")
         threading.Thread(target=work, daemon=True).start()
@@ -300,6 +312,66 @@ class CppLink:
                 return False
 
 
+class MlLink:
+    """TCP client of ml/ml_server.py: one request line, one reply line. Connected while the ML device is on."""
+
+    def __init__(self, panel, host, port, device_id="ml"):
+        self.panel, self.host, self.port, self.device_id = panel, host, port, device_id
+        self.sock, self.file = None, None
+        self.connected = False
+        self.lock = threading.Lock()
+        threading.Thread(target=self._keep, daemon=True).start()
+
+    def _keep(self):
+        while True:
+            time.sleep(1.0)
+            d = self.panel.devices.get(self.device_id)
+            want = d is not None and not d.sim and d.state in ("starting", "on")
+            if want and not self.connected:
+                try:
+                    s = socket.create_connection((self.host, self.port), timeout=2)
+                except OSError:
+                    continue
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                with self.lock:
+                    self.sock, self.file, self.connected = s, s.makefile("rb"), True
+                self.panel.log(f"Connected to the ML server ({self.host}:{self.port})")
+            elif self.connected and not want:
+                self.close()
+            elif self.connected and not self.lock.locked():
+                if self.request("PING", 3) != "PONG":
+                    self.close()
+
+    def close(self):
+        with self.lock:
+            was = self.connected
+            if self.sock:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+            self.sock, self.file, self.connected = None, None, False
+        if was:
+            self.panel.on_ml_disconnect()
+
+    def request(self, line, timeout=5.0):
+        """Reply line, or None if not connected / no answer in time (the link is then closed)."""
+        with self.lock:
+            if not self.sock:
+                return None
+            try:
+                self.sock.settimeout(timeout)
+                self.sock.sendall((line + "\n").encode())
+                reply = self.file.readline()
+            except OSError:
+                reply = b""
+        if not reply:
+            self.panel.log("ML server: no answer, link closed", "bad")
+            self.close()
+            return None
+        return reply.decode(errors="replace").strip()
+
+
 class FakeStateMachine:
     """Simulation of liralab_state_machine with the same protocol (states, ROBOT lines, lock-step loop)."""
 
@@ -312,6 +384,7 @@ class FakeStateMachine:
         self.tip = [0.36, -0.04, 0.42]
         self.fz = 0.0
         self.target_fz = 0.0
+        self.target_xy = None
         self.tare = 0.0
         self.dataset = ''
         self.t0 = time.time()
@@ -363,8 +436,11 @@ class FakeStateMachine:
                     self.tip[i] += random.gauss(0, s) * dt * 6
                 if int(time.time() * 5) != int((time.time() - dt) * 5):
                     self._emit(self._pose())
-            if self.loop:   # PID pulling the contact force towards the target
+            if self.loop:   # PID pulling the contact force towards the target, x/y towards the TARGET
                 self.fz += (self.target_fz - self.fz) * min(1.0, dt * 2.0)
+                if self.target_xy:
+                    for i in (0, 1):
+                        self.tip[i] += (self.target_xy[i] - self.tip[i]) * min(1.0, dt * 3.0)
 
     def send(self, line):
         if not self.connected:
@@ -414,14 +490,15 @@ class FakeStateMachine:
                 def ready():
                     time.sleep(4.0)
                     if self.state == "Z_FORCE_CONTROL" and self.connected:
-                        self.target_fz, self.tare, self.loop = 0.0, 0.0, True
+                        self.target_fz, self.tare, self.loop, self.target_xy = 0.0, 0.0, True, None
                         self._emit("INFO Force control ready: one ROBOT line is sent for every command")
                         self._emit(self._pose(True))
                 threading.Thread(target=ready, daemon=True).start()
                 return True
             if cmd == "TARGET":
                 try:
-                    self.target_fz = float(arg.split(";")[3])
+                    t = [float(x) for x in arg.split(";")[:4]]
+                    self.target_xy, self.target_fz = t[0:2], t[3]
                 except (IndexError, ValueError):
                     self._emit(f"ERROR TARGET needs x;y;z;fz, got: {arg}")
             elif cmd == "TARE":
@@ -443,8 +520,9 @@ class FakeStateMachine:
 
 # ============================================================================ panel
 class Panel:
-    def __init__(self, cfg, mock):
+    def __init__(self, cfg, mock, sim_robot=False):
         self.mock = mock
+        self.sim_robot = sim_robot or mock       # Kinova and F/T simulated (FakeStateMachine)
         self.cfg = cfg
         self.lock = threading.RLock()     # re-entrant: on_line logs while holding it
         self._log = deque(maxlen=500)
@@ -482,11 +560,25 @@ class Panel:
         self.rot = None
         self.wrench = None
         self.t_pose = 0.0
+        self.robot_vals = None           # latest ROBOT line of the force loop (pose + wrench)
+        self.pose0 = None                # latest pose before the loop: initial pose of the policy
+        self.sends = deque(maxlen=30)    # times of the commands sent in the loop (measured rate)
+
+        # ML server (segmentation + policy)
+        self.ml_cfg = cfg.get("ml", {})
+        self.ml_state, self.ml_info = "off", ""      # off, loading, ready, error
+        self.ml_key = None                           # LOAD request in use (json)
+        self.ml_loading = False
+        self.ml_begun = False
+        self.ml_last = None                          # {"diameter", "ms", "frames_ok", "done"} of the last step
+        self.result = None                           # last "aorta found" message
 
         self.scan_networks()
-        self.link = FakeStateMachine(self) if mock else CppLink(self, cpp.get("host", "127.0.0.1"), int(cpp.get("port", 5026)))
+        self.link = (FakeStateMachine(self) if self.sim_robot
+                     else CppLink(self, cpp.get("host", "127.0.0.1"), int(cpp.get("port", 5026))))
+        self.ml = MlLink(self, self.ml_cfg.get("host", "127.0.0.1"), int(self.ml_cfg.get("port", 5027)))
         threading.Thread(target=self._force_loop, daemon=True).start()
-        self.log("Panel started" + (" in simulation" if mock else ""))
+        self.log("Panel started" + (" in simulation" if mock else " with simulated Kinova and F/T" if sim_robot else ""))
 
     # ------------------------------------------------------------------ log
     def log(self, text, level="info"):
@@ -516,11 +608,17 @@ class Panel:
 
     def scan_networks(self):
         for nid, net in self.networks.items():
-            paths = [] if self.mock else sorted(glob.glob(net.get("glob", "")))
+            pats = net.get("glob", [])
+            pats = [pats] if isinstance(pats, str) else pats
+            paths = [] if self.mock else sorted({p for g in pats for p in glob.glob(expand(g), recursive=True)})
             source = "disk"
             if not paths:
-                paths, source = list(net.get("examples", [])), "examples"
-            self.choices[nid] = {"list": [{"path": p, "label": self.checkpoint_label(p)} for p in paths], "source": source}
+                paths, source = [expand(p) for p in net.get("examples", [])], "examples"
+            items = [{"path": p, "label": self.checkpoint_label(p)} for p in paths]
+            if net.get("random") and self.sim_robot:          # timing tests without trained weights
+                items.append({"path": "random", "label": "random weights (timing test)"})
+                paths = paths + ["random"]
+            self.choices[nid] = {"list": items, "source": source}
             if self.selected.get(nid) not in paths:
                 self.selected.pop(nid, None)
                 self.user_picked.discard(nid)
@@ -530,7 +628,8 @@ class Panel:
         for nid, net in self.networks.items():
             if nid in self.user_picked:
                 continue
-            want = net.get("default_phantom") if self.phantom and net.get("default_phantom") else net.get("default")
+            want = ((self.sim_robot and net.get("default_sim")) or (self.phantom and net.get("default_phantom"))
+                    or net.get("default"))
             paths = [c["path"] for c in self.choices[nid]["list"]]
             self.selected[nid] = next((p for p in paths if want and p.endswith(want)), paths[0] if paths else None)
 
@@ -551,9 +650,15 @@ class Panel:
             return RECOVERY
         return OFFLINE
 
+    def ctrl(self):
+        """Config of the selected force-control controller (or {})."""
+        if self.app != "FORCE" or not self.controller:
+            return {}
+        return self.apps["FORCE"].get("controllers", {}).get(self.controller, {})
+
     def missing_devices(self, app):
-        return [self.devices[d].name for d in self.apps[app]["needs"]
-                if d in self.devices and self.devices[d].state != "on"]
+        needs = list(self.apps[app]["needs"]) + (self.ctrl().get("needs", []) if app == "FORCE" else [])
+        return [self.devices[d].name for d in needs if d in self.devices and self.devices[d].state != "on"]
 
     def hint(self):
         ph = self.phase()
@@ -568,9 +673,15 @@ class Panel:
             if missing:
                 return "Start: " + ", ".join(missing)
             return "Press HAND GUIDANCE, then move the probe by hand"
+        if ph in (IDLE, READY) and self.result and not self.missing_devices(self.app or "REGISTER"):
+            return self.result
         if ph == HAND:
-            return ("Probe in place? START records the episode" if self.cpp_state == "REGISTER_EPISODE"
-                    else "Probe on the belly? START begins force control")
+            if self.cpp_state == "REGISTER_EPISODE":
+                return "Probe in place? START records the episode"
+            if self.ctrl().get("client") == "ml" and self.ml_state != "ready":
+                return {"loading": "Loading the networks...", "error": "ML: " + self.ml_info}.get(
+                    self.ml_state, "ML server not connected")
+            return "Probe on the belly? START begins force control"
         return {STARTING: "Torque control settling, force sensor tare...",
                 RECORDING: "Recording: SAVE EPISODE when done",
                 PAUSED: "Paused: the robot holds its pose. RESUME or STOP",
@@ -598,6 +709,7 @@ class Panel:
                 self.tip, self.rot, self.t_pose = v[0:3], v[3:12], time.time()
                 if len(v) >= 15:
                     self.wrench = v[12:15]
+                    self.robot_vals = v[0:15]
                     if self.cpp_state == "Z_FORCE_CONTROL":
                         if not self.loop_active:
                             self.loop_active = True
@@ -607,11 +719,13 @@ class Panel:
                         self.awaiting_reply = True
                 elif not self.loop_active:
                     self.hold = (v[0], v[1])      # latest pose before the loop: where the probe is held
+                    self.pose0 = v[0:12]
             return
         if kind == "STATE":
             prev, self.cpp_state = self.cpp_state, rest
             if rest in ("START", "EXIT"):
                 self.reset_run()
+                self.ml_release()
                 if prev == "REGISTER_EPISODE":
                     self.dataset = self.new_dataset_name()
             if rest == "Z_FORCE_CONTROL" and prev == "RECOVERY":
@@ -633,18 +747,141 @@ class Panel:
             self.log("State machine disconnected", "warn")
         self.cpp_state = None
         self.reset_run()
+        self.ml_release()
 
     def reset_run(self):
         self.run_sent = self.loop_active = self.recording = self.paused = False
         self.awaiting_reply = self.pending_tare = False
         self.t_run = None
         self.wrench = None
+        self.robot_vals = None
+        self.ml_begun = False
+        self.sends.clear()
+
+    # ------------------------------------------------------------------ ML
+    def ml_request_cfg(self):
+        ctrl = self.ctrl()
+        nets = ctrl.get("networks", [])
+        cfg = {"host_root": ROOT, "seg_model": self.networks.get("seg_aorta", {}).get("model", "HarDMSEG")}
+        cfg.update(self.ml_cfg.get("params", {}))
+        for nid, key in (("seg_aorta", "seg"), ("policy", "policy"), ("source", "source")):
+            if nid in nets:
+                cfg[key] = self.selected.get(nid)
+        return json.dumps(cfg, sort_keys=True)
+
+    def ml_load(self):
+        """LOAD the selected networks and image source in the ML server (background, again if the choice changes)."""
+        if self.ctrl().get("client") != "ml" or not self.ml.connected:
+            return
+        if self.ml_loading:
+            return                                   # the loading thread checks the choice again at the end
+        if self.ml_state == "ready" and self.ml_key == self.ml_request_cfg():
+            return
+        self.ml_loading = True
+
+        def work():
+            while True:
+                key = self.ml_request_cfg()
+                self.ml_state, self.ml_info = "loading", "loading..."
+                self.log("ML: loading the networks and the image source")
+                reply = self.ml.request("LOAD " + key, timeout=300) or "ERROR no ML server"
+                ok = reply.startswith("OK")
+                self.ml_key = key if ok else None
+                self.ml_state, self.ml_info = ("ready" if ok else "error"), reply[3:] if ok else reply[6:]
+                self.log(f"ML: {self.ml_info}", "info" if ok else "bad")
+                if not (self.ctrl().get("client") == "ml" and self.cpp_state == "Z_FORCE_CONTROL") \
+                        or key == self.ml_request_cfg():
+                    break
+            self.ml_loading = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def ml_release(self):
+        """Back in START: free the image source (the C++ recorder may need the capture card)."""
+        if self.ml_state == "off" or not self.ml.connected:
+            self.ml_state, self.ml_key = "off", None
+            return
+        self.ml_state, self.ml_key, self.ml_info = "off", None, ""
+        threading.Thread(target=lambda: self.ml.request("UNLOAD", 10), daemon=True).start()
+
+    def on_ml_disconnect(self):
+        self.log("ML server disconnected", "warn")
+        self.ml_state, self.ml_key, self.ml_info = "off", None, ""
+        if self.loop_active and self.ctrl().get("client") == "ml":
+            self.log("Policy run stopped: no ML server", "bad")
+            self.send("QUIT")
+
+    def ml_fail(self, reply):
+        self.log(f"ML step failed ({reply or 'no answer'}): run stopped", "bad")
+        self.send("QUIT")
+
+    def _wait_until(self, t):
+        d = t - time.time()
+        if d > 0:
+            time.sleep(d)
+
+    def _loop_ok(self):
+        return self.loop_active and not self.paused and self.cpp_state == "Z_FORCE_CONTROL"
+
+    def _ml_step(self):
+        """Policy controller: one STEP to the ML server for every ROBOT line, the action as TARGET (<= loop_hz)."""
+        v = self.robot_vals
+        if self.pending_tare:
+            self._wait_until(self.next_send)
+            self.pending_tare = False
+            self.next_send = time.time() + 1.0 / self.loop_hz
+            self.link.send("TARE")
+            return
+        if not self.ml_begun:
+            if not self.pose0:
+                return self.ml_fail("no initial pose")
+            r = self.ml.request("BEGIN " + "".join(f"{x:.6f};" for x in self.pose0), 5)
+            if r != "OK":
+                return self.ml_fail(r)
+            self.ml_begun = True
+            self.result = None
+        r = self.ml.request("STEP " + "".join(f"{x:.6f};" for x in v), 3)
+        if not r or not r.startswith("ACTION "):
+            return self.ml_fail(r)
+        try:
+            a = [float(x) for x in r[7:].split(";")]
+            x, y, z, fz, diam, ms, nok, done = a[0], a[1], a[2], a[3], a[4], a[5], int(a[6]), bool(a[7])
+        except (IndexError, ValueError):
+            return self.ml_fail(r)
+        self.ml_last = {"diameter": diam, "ms": ms, "frames_ok": nok, "done": done}
+        # safety: x, y inside the box, |fz| <= force_max (z comes from the force PID of the C++)
+        bx, by = self.box["x"], self.box["y"]
+        cx, cy = min(max(x, bx[0]), bx[1]), min(max(y, by[0]), by[1])
+        if (cx, cy) != (x, y) and not getattr(self, "_clip_warned", False):
+            self._clip_warned = True
+            self.log(f"Policy target outside the safety box: clipped to x={cx:.3f} y={cy:.3f}", "warn")
+        fz = min(max(fz, -self.fz_max), self.fz_max)
+        self._wait_until(self.next_send)
+        if not self._loop_ok():
+            if self.paused and self.cpp_state == "Z_FORCE_CONTROL":
+                self.awaiting_reply = True           # answered after RESUME
+            return
+        if done:
+            secs = time.time() - (self.t_run or time.time())
+            self.result = f"Aorta found: mean diameter {diam:.1f} mm in {secs:.1f} s"
+            self.log(self.result)
+            self.send("QUIT")
+            return
+        self.next_send = time.time() + 1.0 / self.loop_hz
+        self.sends.append(time.time())
+        self.link.send(f"TARGET {cx:.4f};{cy:.4f};{z:.4f};{fz:.2f}")
 
     def _force_loop(self):
-        """Constant-force controller: answers every ROBOT line of the loop with one command, at loop_hz."""
+        """Answers every ROBOT line of the loop with one command, at most loop_hz."""
         while True:
             time.sleep(0.003)
             if not (self.awaiting_reply and self.loop_active and not self.paused and self.cpp_state == "Z_FORCE_CONTROL"):
+                continue
+            if self.ctrl().get("client") == "ml":
+                self.awaiting_reply = False
+                try:
+                    self._ml_step()
+                except Exception as e:                 # never leave the loop thread
+                    self.ml_fail(f"{type(e).__name__}: {e}")
                 continue
             now = time.time()
             if now < self.next_send:
@@ -657,6 +894,7 @@ class Panel:
                 continue
             x, y = self.hold if self.hold else self.tip[0:2]
             z = self.tip[2] if self.tip else 0.0
+            self.sends.append(now)
             self.link.send(f"TARGET {x:.4f};{y:.4f};{z:.4f};{self.fz_target:.2f}")
 
     # -------------------------------------------------------------- actions
@@ -673,7 +911,7 @@ class Panel:
                 if off:
                     return {"ok": False, "msg": f"{dev.name} needs {', '.join(off)} on first"}
                 self.log(f"{dev.name}: start")
-                (dev.mock_start if self.mock else dev.real_start)()
+                dev.start()
                 return {"ok": True}
             if name == "device_stop":
                 users = [d for d in self.devices.values() if dev.id in d.requires and d.state in ("on", "starting")]
@@ -681,11 +919,13 @@ class Panel:
                     return {"ok": False, "msg": f"Stop first: {', '.join(d.name for d in users)}"}
                 if dev.id == "kinova" and self.cpp_state not in (None, "START"):
                     self.send("QUIT")
+                if dev.id == "ml" and self.loop_active and self.ctrl().get("client") == "ml":
+                    return {"ok": False, "msg": "STOP the policy run first"}
                 self.log(f"{dev.name}: stop")
-                (dev.mock_stop if self.mock else dev.real_stop)()
+                dev.stop()
                 return {"ok": True}
             label = a.get("action")
-            if self.mock:
+            if dev.sim:
                 self.log(f"{dev.name}: {label} (simulated, nothing run)")
                 return {"ok": True}
             return {"ok": True} if dev.real_action(label) else {"ok": False, "msg": f"{dev.name} is busy"}
@@ -734,6 +974,9 @@ class Panel:
                     self.samples = max(0, int(a["samples"]))
                 except (TypeError, ValueError):
                     return {"ok": False, "msg": "samples: not a number"}
+            if self.phase() == HAND and self.cpp_state == "Z_FORCE_CONTROL" and \
+                    any(k in a for k in ("phantom", "controller", "network")):
+                self.ml_load()                               # networks changed during hand guidance
             return {"ok": True}
 
         if name == "rescan":
@@ -754,8 +997,13 @@ class Panel:
                     return {"ok": False, "msg": f"Dataset '{self.dataset}' exists (the C++ would delete its images): choose another name"}
                 self.send(f"REGISTER {self.dataset}")
             else:
-                self.hold = None
+                todo = self.ctrl().get("todo")
+                if todo:
+                    return {"ok": False, "msg": todo}
+                self.hold = self.pose0 = None
+                self.result = None
                 self.send("FORCE")
+                self.ml_load()
             return {"ok": True}
 
         if name == "start":
@@ -765,9 +1013,15 @@ class Panel:
             if self.cpp_state == "REGISTER_EPISODE":
                 self.send(f"RECORD {self.samples}")
                 return {"ok": True}
-            ctrl = self.apps[self.app]["controllers"][self.controller]
-            if ctrl.get("client") != "panel":
-                return {"ok": False, "msg": f"{ctrl['label']} needs the ML client, not connected yet: use Constant force"}
+            ctrl = self.ctrl()
+            if ctrl.get("todo"):
+                return {"ok": False, "msg": ctrl["todo"]}
+            if ctrl.get("client") == "ml":
+                if not self.ml.connected:
+                    return {"ok": False, "msg": "ML server not connected: start it in Devices"}
+                if self.ml_state != "ready":
+                    return {"ok": False, "msg": "Networks not loaded yet" if self.ml_state == "loading" else f"ML: {self.ml_info}"}
+                self._clip_warned = False
             self.run_sent = True
             self.send("RUN")
             return {"ok": True}
@@ -805,13 +1059,13 @@ class Panel:
 
     # ---------------------------------------------------------------- state
     def tick(self):
-        if self.mock:
-            for d in self.devices.values():
+        for d in self.devices.values():
+            if d.sim:
                 d.mock_tick()
 
     def slow_tick(self):
-        if not self.mock:
-            for d in self.devices.values():
+        for d in self.devices.values():
+            if not d.sim:
                 d.real_tick()
 
     def box_status(self):
@@ -823,6 +1077,18 @@ class Panel:
             margins.append(min(self.tip[i] - lo, hi - self.tip[i]))
         m = min(margins)
         return {"margin": m, "axis": "xyz"[margins.index(m)], "level": "bad" if m < 0 else "warn" if m < 0.02 else "ok"}
+
+    def loop_rate(self):
+        t = [x for x in self.sends if time.time() - x < 5.0]
+        return (len(t) - 1) / (t[-1] - t[0]) if len(t) >= 3 and t[-1] > t[0] else None
+
+    def echo_jpeg(self, raw=False):
+        name = os.path.join(self.ml_cfg.get("frames", "/dev/shm"), "aurovas_echo_raw.jpg" if raw else "aurovas_echo.jpg")
+        try:
+            with open(name, "rb") as f:
+                return f.read()
+        except OSError:
+            return None
 
     def snapshot(self, since):
         with self.lock:
@@ -838,7 +1104,9 @@ class Panel:
             "app": self.app,
             "apps": {k: {"label": v["label"], "needs": v["needs"],
                          "controllers": {c: {"label": cv["label"], "networks": cv.get("networks", []),
-                                             "ready": cv.get("client") == "panel"}
+                                             "client": cv.get("client"), "todo": cv.get("todo"),
+                                             "ready": not cv.get("todo") and (cv.get("client") == "panel" or (
+                                                 self.ml.connected and (self.controller != c or self.ml_state != "error")))}
                                          for c, cv in v.get("controllers", {}).items()}}
                      for k, v in self.apps.items()},
             "controller": self.controller,
@@ -856,8 +1124,14 @@ class Panel:
             "robot": {"tip": self.tip if fresh else None, "box": self.box,
                       "box_status": self.box_status() if fresh else None},
             "force": {"wrench": self.wrench if ph in (RUNNING, PAUSED) else None},
-            "echo": {"source": "mock" if self.mock else "none",
-                     "online": bool(self.devices.get("echo") and self.devices["echo"].state == "on")},
+            "echo": {"source": "mock" if self.mock else "ml" if self.ml_state in ("loading", "ready") else "none",
+                     "online": bool(self.devices.get("echo") and self.devices["echo"].state == "on")
+                               or self.ml_state in ("loading", "ready")},
+            "ml": {"connected": self.ml.connected, "state": self.ml_state, "info": self.ml_info,
+                   "last": self.ml_last if ph in (RUNNING, PAUSED) else None,
+                   "need": int(self.ml_cfg.get("params", {}).get("frames_to_success", 10))},
+            "loop": {"hz": self.loop_rate() if ph in (RUNNING, PAUSED) else None},
+            "result": self.result,
             "log": lines,
         }
 
@@ -881,6 +1155,12 @@ def make_handler(panel):
             if url.path in ("/", "/index.html"):
                 with open(os.path.join(HERE, "index.html"), "rb") as f:
                     self._send(200, f.read(), "text/html; charset=utf-8")
+            elif url.path == "/api/echo.jpg":
+                data = panel.echo_jpeg(raw="raw=1" in (url.query or ""))
+                if data is None:
+                    self._send(404, "no image", "text/plain")
+                else:
+                    self._send(200, data, "image/jpeg")
             elif url.path == "/api/state":
                 since = int(parse_qs(url.query).get("since", ["0"])[0])
                 self._send(200, json.dumps(panel.snapshot(since)), "application/json")
@@ -907,12 +1187,13 @@ def main():
     ap.add_argument("--real", action="store_true", help="run the device commands and connect to the C++ (default: simulation)")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to open the panel from other computers")
     ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--sim-robot", action="store_true", help="with --real: Kinova and F/T simulated, the rest real")
     ap.add_argument("--config", default=os.path.join(HERE, "devices.json"))
     args = ap.parse_args()
 
     with open(args.config) as f:
         cfg = json.load(f)
-    panel = Panel(cfg, mock=not args.real)
+    panel = Panel(cfg, mock=not args.real, sim_robot=args.sim_robot)
 
     def loop():
         n = 0
@@ -931,7 +1212,8 @@ def main():
     signal.signal(signal.SIGINT, interrupt)       # also when started in the background (SIGINT ignored there)
 
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(panel))
-    print(f"Aurovas panel on http://{args.host}:{args.port} ({'real' if args.real else 'simulation'})", flush=True)
+    mode = "simulation" if not args.real else "real, simulated robot" if args.sim_robot else "real"
+    print(f"Aurovas panel on http://{args.host}:{args.port} ({mode})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -35,5 +35,29 @@ services:
       - /dev/shm:/dev/shm
     command: sleep infinity
 
+  # ML server (segmentation + ACT policy on the GPU), started by the panel ("ML (GPU)" device):
+  #   docker compose --profile ml build ml     # aurovas-ml:humble, needs aurovas:humble
+  #   docker compose --profile ml up ml
+  # ~/Code/Aurovas is mounted on /aurovas: checkpoints in ../../models (seg_aorta/*.pth, policy/.../pretrained_model)
+  ml:
+    image: aurovas-ml:humble
+    container_name: aurovas-ml
+    profiles: ["ml"]
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
+    runtime: nvidia
+    network_mode: host      # TCP 5027 for the panel
+    ipc: host
+    privileged: true        # ultrasound capture card /dev/video*
+    init: true
+    volumes:
+      - ..:/aurovas/liralab_kinova
+      - ../../ACT:/aurovas/ACT
+      - ../../models:/aurovas/models
+      - /dev:/dev
+      - /dev/shm:/dev/shm   # aurovas_echo.jpg, read by the panel
+    command: python3 -u /aurovas/liralab_kinova/ml/ml_server.py --act-repo /aurovas/ACT --root /aurovas
+
 volumes:
   ws:

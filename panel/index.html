@@ -160,7 +160,7 @@
         <canvas id="echo" width="1280" height="720"></canvas>
         <div class="off" id="echo-off">Ultrasound off</div>
         <div class="hud">
-          <span id="hud-state">---</span><span id="hud-fz">Fz –</span><span id="hud-time"></span>
+          <span id="hud-state">---</span><span id="hud-fz">Fz –</span><span id="hud-ml" hidden></span><span id="hud-time"></span>
           <button id="hud-exit">✕ Exit</button><button id="hud-stop">STOP</button>
         </div>
       </div>
@@ -300,7 +300,13 @@ function render() {
   $('hud-state').style.color = getComputedStyle($('state-big')).color;
   $('hud-time').textContent = S.run_time != null ? fmtTime(S.run_time) : '';
   $('hud-time').hidden = S.run_time == null;
-  $('hud-fz').textContent = S.force.wrench ? `Fz ${S.force.wrench[2].toFixed(1)} / ${S.fz_target.toFixed(1)} N` : 'Fz –';
+  const mlRun = S.app === 'FORCE' && S.apps.FORCE.controllers[S.controller].client === 'ml';
+  $('hud-fz').textContent = S.force.wrench
+    ? `Fz ${S.force.wrench[2].toFixed(1)}` + (mlRun ? ' N' : ` / ${S.fz_target.toFixed(1)} N`) : 'Fz –';
+  const L = S.ml.last;
+  $('hud-ml').hidden = !L;
+  if (L) $('hud-ml').textContent = `⌀ ${L.diameter.toFixed(1)} mm · ${L.frames_ok}/${S.ml.need} · ML ${L.ms.toFixed(0)} ms`
+                                   + (S.loop.hz ? ` · ${S.loop.hz.toFixed(1)} Hz` : '');
 
   renderDevices();
   renderMode();
@@ -316,7 +322,7 @@ function renderDevices() {
     const dot = d.busy ? 'busy' : d.state;
     return `<div class="dev">
       <span class="dot ${dot}"></span>
-      <div><div class="name">${esc(d.name)} <span class="dim">· ${DEV_TEXT[d.state]}</span></div>
+      <div><div class="name">${esc(d.name)} <span class="dim">· ${DEV_TEXT[d.state]}${d.sim ? ' · simulated' : ''}</span></div>
            <div class="detail">${esc(d.info || d.detail)}</div></div>
       <div class="btns">
         ${d.actions.map(a => `<button class="extra" data-dev="${d.id}" data-op="device_action" data-label="${esc(a)}" ${d.busy || (d.state !== 'on' && a !== 'Build image') ? 'disabled' : ''}>${esc(a)}</button>`).join('')}
@@ -355,10 +361,20 @@ function renderMode() {
         <select data-net="${nid}" ${locked ? 'disabled' : ''}>${opts || '<option>no checkpoint</option>'}</select>
         <div class="src" title="${esc(n.selected || '')}">${n.source === 'examples' ? 'example · ' : ''}${esc(n.selected || '')}</div></div>`;
     }).join(''));
-    $('ctrl-note').textContent = ctrl.ready
-      ? `The panel holds x, y where the probe is at START and asks the C++ for the target Fz (${S.loop_hz} Hz).`
-      : 'Needs the ML client (segmentation / policy), not connected yet: START is disabled.';
-    $('ctrl-note').style.color = ctrl.ready ? 'var(--dim)' : 'var(--warn)';
+    let note, warn = !ctrl.ready;
+    if (ctrl.todo) note = ctrl.todo;
+    else if (ctrl.client === 'panel')
+      note = `The panel holds x, y where the probe is at START and asks the C++ for the target Fz (${S.loop_hz} Hz).`;
+    else if (!S.ml.connected) note = 'Start the ML (GPU) device: segmentation and policy run there.';
+    else {
+      note = {off: 'HAND GUIDANCE loads the networks and shows the segmented image.',
+              loading: 'Loading the networks...', ready: 'Networks ready: ' + S.ml.info,
+              error: 'ML error: ' + S.ml.info}[S.ml.state] || S.ml.state;
+      note += ` The policy sets x, y and Fz (at most ${S.loop_hz} Hz); the run stops when the aorta is found.`;
+      warn = S.ml.state === 'error';
+    }
+    $('ctrl-note').textContent = note;
+    $('ctrl-note').style.color = warn ? 'var(--warn)' : 'var(--dim)';
   }
 
   if (S.app) {
@@ -409,7 +425,7 @@ function renderForce() {
   if (w) {
     forceBuf.push({ t:S.time, fx:w[0], fy:w[1], fz:w[2] });
     $('fx').textContent = w[0].toFixed(2); $('fy').textContent = w[1].toFixed(2); $('fz').textContent = w[2].toFixed(2);
-    $('force-info').textContent = 'last ' + FORCE_WINDOW + ' s';
+    $('force-info').textContent = 'last ' + FORCE_WINDOW + ' s' + (S.loop.hz ? ` · loop ${S.loop.hz.toFixed(1)} Hz` : '');
   } else {
     ['fx','fy','fz'].forEach(k => $(k).textContent = '–');
     $('force-info').textContent = 'during force control';
@@ -479,7 +495,11 @@ function drawForce() {
 const echo = $('echo'), eg = echo.getContext('2d');
 const EW = 320, EH = 180, ebuf = document.createElement('canvas'); ebuf.width = EW; ebuf.height = EH;
 const ebg = ebuf.getContext('2d'), eimg = ebg.createImageData(EW, EH);
+const mlImg = new Image(); let mlBusy = false, mlLast = 0;
+mlImg.onload = () => { mlBusy = false; mlLast = performance.now(); };
+mlImg.onerror = () => { mlBusy = false; };
 function drawEcho() {
+  if (S && S.echo.source === 'ml') return drawMlEcho();
   const on = S && S.echo.online && S.echo.source === 'mock';
   const off = $('echo-off');
   if (!on) {
@@ -528,6 +548,29 @@ function drawEcho() {
     eg.fillText(`offset ${((px - mid) / sx / 8).toFixed(1)} mm (simulated)`, 10*u, echo.height - 12*u);
   }
   setTimeout(() => requestAnimationFrame(drawEcho), 66);
+}
+
+function drawMlEcho() {          // image segmented by the ML server (ROI 256x256, mask and circle drawn there)
+  const off = $('echo-off');
+  if (!mlBusy) { mlBusy = true; mlImg.src = '/api/echo.jpg?' + (overlays.mask ? '' : 'raw=1&') + 't=' + Date.now(); }
+  if (mlImg.naturalWidth && performance.now() - mlLast < 3000) {
+    off.style.display = 'none';
+    eg.fillStyle = '#000'; eg.fillRect(0, 0, echo.width, echo.height);
+    const s = Math.min(echo.width / mlImg.naturalWidth, echo.height / mlImg.naturalHeight);
+    const w = mlImg.naturalWidth * s, h = mlImg.naturalHeight * s, x0 = (echo.width - w) / 2, y0 = (echo.height - h) / 2;
+    eg.drawImage(mlImg, x0, y0, w, h);
+    if (overlays.grid) {
+      eg.strokeStyle = 'rgba(255,255,255,.15)'; eg.lineWidth = 1;
+      for (let k = 1; k < 8; k++) {
+        eg.beginPath(); eg.moveTo(x0 + k * w / 8, y0); eg.lineTo(x0 + k * w / 8, y0 + h); eg.stroke();
+        eg.beginPath(); eg.moveTo(x0, y0 + k * h / 8); eg.lineTo(x0 + w, y0 + k * h / 8); eg.stroke();
+      }
+    }
+  } else {
+    off.style.display = 'flex';
+    off.textContent = S.ml.state === 'loading' ? 'Loading the networks and the image source...' : 'Waiting for the ultrasound image...';
+  }
+  setTimeout(() => requestAnimationFrame(drawEcho), 80);
 }
 
 // --------------------------------------------------------------- events
