@@ -106,7 +106,7 @@ DatasetRecorder::DatasetRecorder(const std::string folderName, KinovaLiralab::Ro
     // === OPEN CAN COMUNICATIONS ===
     forceSensor = new CanDevice();
 
-    if(!forceSensor->Open("can0")) {"Cannot open CAN";return;}
+    if(!forceSensor->Open("can0")) {std::cerr << "Cannot open CAN" << std::endl; return;}
 
     forceSensor->InitCompensation();
 
@@ -282,10 +282,13 @@ bool DatasetRecorder::ContainsPureGreenPixel(const cv::Mat& frame)
 void DatasetRecorder::StopRecord()
 {
     _stopRecording = true;
-    _recordingThread.join();
+    if(_recordingThread.joinable()) _recordingThread.join();
 }
 DatasetRecorder::~DatasetRecorder()
 {
+    StopRecord();                       // a running thread must be joined before destruction
     if (_csvFile) fclose(_csvFile);
+    for (double* f : _forceStates) delete[] f;
+    delete forceSensor;                 // closes the CAN socket
 }
 

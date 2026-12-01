@@ -10,6 +10,7 @@ class ZForceControl
 {
     public:
         ZForceControl(KinovaLiralab::Robot* robot, CanDevice* forceSensor);
+        ~ZForceControl() { if (_csvFile) { _csvFile->close(); delete _csvFile; } }
         void RunControl(double fzRef);
         void RunControlHybrid_test(double fzRef, const KDL::Frame& policyTargetFrame);
         void RunControlHybrid(double xTarget, double yTarget, double fzTarget);
@@ -40,7 +41,7 @@ class ZForceControl
 
         std::chrono::steady_clock::time_point _lastTime;
         int frame_to_save = 200;
-        std::ofstream* _csvFile;
+        std::ofstream* _csvFile = nullptr;
         KDL::Frame z_delta_world;
 };
 
@@ -48,7 +49,7 @@ ZForceControl::ZForceControl(KinovaLiralab::Robot* robot, CanDevice* forceSensor
 {
     _forceSensor = forceSensor;
 
-    if(!_forceSensor->Open("can0")) {"Cannot open CAN";return;}
+    if(!_forceSensor->Open("can0")) {std::cerr << "Cannot open CAN" << std::endl; return;}
 
     _forceSensor->InitCompensation();
     _lastTime = std::chrono::steady_clock::now();

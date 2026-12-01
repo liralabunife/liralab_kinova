@@ -1015,7 +1015,7 @@ namespace KinovaLiralab
     void Robot::StopApp()
     {
          _stopApp = true;
-         _realtimeThread.join();
+         if(_realtimeThread.joinable()) _realtimeThread.join();   // no thread running: nothing to stop
     }
 
     void Robot::UpdateRobotState(const KORTEX::BaseCyclic::Feedback& baseFeedback, const KDL::JntArray& q)

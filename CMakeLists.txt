@@ -25,8 +25,18 @@ find_package(OpenCV REQUIRED)
 include_directories(${PROJECT_SOURCE_DIR}/include)
 
 # KortexApiCpp
+# lib/libKortexApiCpp.a is x86_64; on aarch64 (Jetson) use the one of the Docker image (docker/Dockerfile)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+  set(_kortex_default /opt/kortex_api/lib/release/libKortexApiCpp.a)
+else()
+  set(_kortex_default ${PROJECT_SOURCE_DIR}/lib/libKortexApiCpp.a)
+endif()
+set(KORTEX_API_LIB ${_kortex_default} CACHE FILEPATH "Kortex API 2.7.0 static library for this architecture")
+if(NOT EXISTS ${KORTEX_API_LIB})
+  message(FATAL_ERROR "Kortex API not found: ${KORTEX_API_LIB} (set -DKORTEX_API_LIB=...)")
+endif()
 add_library(libKortexApiCpp STATIC IMPORTED)
-set_target_properties(libKortexApiCpp PROPERTIES IMPORTED_LOCATION ${PROJECT_SOURCE_DIR}/lib/libKortexApiCpp.a)
+set_target_properties(libKortexApiCpp PROPERTIES IMPORTED_LOCATION ${KORTEX_API_LIB})
 
 
 # Aggiungi l'eseguibile
@@ -58,8 +68,23 @@ target_include_directories(liralab_kinova
 
 add_compile_options(-Wno-deprecated-declarations)
 
-# Installazione dell'eseguibile
-install(TARGETS liralab_kinova DESTINATION lib/${PROJECT_NAME})
+# Macchina a stati (START -> REGISTER_EPISODE | Z_FORCE_CONTROL -> RECOVERY), comandata via TCP
+add_executable(liralab_state_machine src/mainStateMachine.cpp src/KinovaLiralab.cpp src/ftSenseHandler.cpp)
+target_link_libraries(liralab_state_machine libKortexApiCpp Eigen3::Eigen orocos-kdl urdf::urdf ${OpenCV_LIBS} Threads::Threads)
+ament_target_dependencies(liralab_state_machine urdf kdl_parser)
+target_include_directories(liralab_state_machine
+  PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${OpenCV_INCLUDE_DIRS}
+    ${PROJECT_SOURCE_DIR}/include/client
+    ${PROJECT_SOURCE_DIR}/include/client_stubs
+    ${PROJECT_SOURCE_DIR}/include/common
+    ${PROJECT_SOURCE_DIR}/include/messages
+    ${PROJECT_SOURCE_DIR}/include/liralab_kinova
+)
+
+# Installazione degli eseguibili
+install(TARGETS liralab_kinova liralab_state_machine DESTINATION lib/${PROJECT_NAME})
 
 # Installazione della libreria statica libKortexApiCpp
 install(FILES ${PROJECT_SOURCE_DIR}/lib/libKortexApiCpp.a DESTINATION lib/${PROJECT_NAME}/.lib)

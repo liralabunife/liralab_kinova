@@ -1,0 +1,8 @@
+#!/bin/bash
+# Build liralab_kinova (liralab_kinova + liralab_state_machine) with the aarch64 Kortex API of the image.
+set -e
+source /usr/local/bin/ros-env
+cd /root/ws
+colcon build --packages-select liralab_kinova --event-handlers console_direct+ \
+    --cmake-args -DKORTEX_API_LIB=/opt/kortex_api/lib/release/libKortexApiCpp.a "$@"
+echo "aurovas-build: done"

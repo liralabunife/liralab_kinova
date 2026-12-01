@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurovas · Kinova</title>
+<style>
+  :root { --bg:#111418; --card:#1b2027; --line:#2c333d; --text:#e6e9ee; --dim:#8b95a3;
+          --ok:#3fb950; --warn:#d29922; --bad:#f85149; --acc:#4c8dff; --btn:#262d37;
+          --mono: ui-monospace, 'SF Mono', 'JetBrains Mono', monospace; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; padding-bottom:78px; }
+
+  /* ---- header */
+  header { display:flex; align-items:center; gap:10px; padding:10px 16px; border-bottom:1px solid var(--line);
+           position:sticky; top:0; background:var(--bg); z-index:5; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 10px 0 0; letter-spacing:.3px; }
+  header h1 span { color:var(--dim); font-weight:400; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:99px; background:var(--card);
+          border:1px solid var(--line); font-size:12px; color:var(--dim); white-space:nowrap; }
+  .pill::before { content:''; width:7px; height:7px; border-radius:50%; background:var(--line); }
+  .pill.ok { border-color:var(--ok); color:var(--ok); } .pill.ok::before { background:var(--ok); }
+  .pill.warn { border-color:var(--warn); color:var(--warn); } .pill.warn::before { background:var(--warn); }
+  .pill.bad { border-color:var(--bad); color:var(--bad); } .pill.bad::before { background:var(--bad); }
+  .pill.plain::before { display:none; }
+  #mock { border-style:dashed; }
+  #stop { margin-left:auto; background:var(--bad); color:#fff; border:0; border-radius:10px; font-size:20px;
+          font-weight:700; padding:12px 34px; cursor:pointer; letter-spacing:1px; }
+  #stop:hover { filter:brightness(1.1); box-shadow:0 0 16px rgba(248,81,73,.35); }
+
+  /* ---- banner */
+  #banner { display:flex; align-items:center; gap:10px; margin:12px 14px 0; padding:9px 14px; border-radius:10px;
+            border:1px solid var(--warn); background:rgba(210,153,34,.08); color:var(--warn); font-weight:600; }
+  #banner.hidden { display:none; }
+
+  /* ---- layout */
+  main { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(0,1fr); gap:14px; padding:14px; }
+  @media (max-width:1050px) { main { grid-template-columns:1fr; } }
+  .col { display:flex; flex-direction:column; gap:14px; min-width:0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; }
+  .card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.8px; color:var(--dim); margin:0 0 10px;
+             display:flex; align-items:center; gap:8px; font-weight:600; }
+  .card h2 .right { margin-left:auto; text-transform:none; letter-spacing:0; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:6px 0; }
+  .dim { color:var(--dim); font-size:12px; }
+  .num { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+
+  button { background:var(--btn); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 12px;
+           cursor:pointer; font:inherit; }
+  button:hover:not(:disabled) { border-color:var(--acc); }
+  button:disabled { opacity:.35; cursor:not-allowed; }
+  button.sel { border-color:var(--acc); color:var(--acc); background:rgba(76,141,255,.08); }
+  .toggle { font-size:12px; padding:4px 9px; }
+  .toggle.on { border-color:var(--ok); color:var(--ok); }
+  select, input { background:var(--btn); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 7px; font:inherit; }
+  input:focus, select:focus { outline:none; border-color:var(--acc); }
+
+  /* ---- state */
+  #state-big { font:700 30px/1.1 var(--mono); letter-spacing:1px; }
+  #state-big.RUNNING, #state-big.RECORDING { color:var(--ok); }
+  #state-big.PAUSED, #state-big.HAND_GUIDANCE, #state-big.STARTING { color:var(--warn); }
+  #state-big.RECOVERY, #state-big.OFFLINE { color:var(--bad); } #state-big.IDLE { color:var(--dim); } #state-big.READY { color:var(--acc); }
+  #state-sub { color:var(--dim); margin-top:4px; }
+
+  /* ---- devices */
+  .dev { display:grid; grid-template-columns:12px 1fr auto; gap:10px; align-items:center; padding:8px 0;
+         border-top:1px solid var(--line); }
+  .dev:first-child { border-top:0; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--line); }
+  .dot.on { background:var(--ok); box-shadow:0 0 8px rgba(63,185,80,.6); }
+  .dot.starting, .dot.stopping, .dot.busy { background:var(--warn); animation:blink 1s infinite; }
+  .dot.error { background:var(--bad); }
+  @keyframes blink { 50% { opacity:.3; } }
+  .dev .name { font-weight:600; } .dev .detail { color:var(--dim); font-size:12px; }
+  .dev .btns { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+  .dev .btns button { padding:5px 10px; font-size:12px; }
+  .dev .btns button.extra { color:var(--dim); }
+
+  /* ---- mode */
+  #apps button { font-weight:600; padding:9px 18px; }
+  .opt { display:grid; grid-template-columns:110px 1fr; gap:10px; align-items:center; margin:9px 0; }
+  .opt .k { color:var(--dim); font-size:12px; }
+  .opt select { width:100%; min-width:0; }
+  .opt .src { grid-column:2; margin-top:-6px; font-size:11px; color:var(--dim); font-family:var(--mono);
+              overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; width:max-content; max-width:100%; flex-wrap:wrap; }
+  .seg button { border:0; border-radius:0; border-right:1px solid var(--line); padding:6px 12px; }
+  .seg button:last-child { border-right:0; }
+  .seg button.sel { background:rgba(76,141,255,.15); color:var(--acc); }
+  .seg button .tag { font-size:10px; color:var(--warn); margin-left:4px; }
+  .note { font-size:12px; color:var(--warn); margin:4px 0 0; }
+
+  /* ---- ultrasound */
+  .screen { position:relative; width:100%; aspect-ratio:16/9; background:#000; border-radius:8px; overflow:hidden; }
+  .screen canvas { position:absolute; inset:0; width:100%; height:100%; }
+  .screen .off { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--dim); text-align:center; padding:20px; }
+  .screen:fullscreen { aspect-ratio:auto; border-radius:0; }
+  .screen .hud { position:absolute; top:12px; left:12px; right:12px; display:none; gap:10px; align-items:center;
+                 font:600 14px var(--mono); pointer-events:none; }
+  .screen:fullscreen .hud { display:flex; }
+  .hud span { background:rgba(0,0,0,.6); border:1px solid var(--line); border-radius:8px; padding:5px 10px; }
+  .hud button { pointer-events:auto; margin-left:auto; }
+  .hud #hud-stop { margin-left:0; background:var(--bad); color:#fff; border:0; font-weight:700; padding:8px 22px; }
+
+  /* ---- force */
+  #force-canvas { width:100%; height:190px; display:block; }
+  .fvals { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; margin-top:8px; }
+  .fval { background:#151a20; border:1px solid var(--line); border-radius:8px; padding:6px 10px; }
+  .fval .k { font-size:11px; color:var(--dim); } .fval .v { font:600 18px var(--mono); }
+  .fval.main .v { color:var(--acc); }
+  .fval input { width:100%; font:600 17px var(--mono); padding:1px 4px; color:var(--ok); }
+
+  /* ---- robot */
+  .axis { display:grid; grid-template-columns:18px 1fr 70px; gap:8px; align-items:center; margin:7px 0; }
+  .axis .bar { position:relative; height:10px; background:#151a20; border:1px solid var(--line); border-radius:5px; }
+  .axis .mark { position:absolute; top:-4px; width:4px; height:16px; margin-left:-2px; border-radius:2px; background:var(--ok); }
+  .axis .lim { display:flex; justify-content:space-between; font-size:10px; color:var(--dim); grid-column:2; margin-top:-5px; }
+
+  /* ---- log */
+  #log { font:12px/1.5 var(--mono); color:var(--dim); white-space:pre-wrap; height:170px; overflow:auto; }
+  #log .warn { color:var(--warn); } #log .bad { color:var(--bad); }
+  #log .t { color:#5b6573; margin-right:8px; }
+
+  /* ---- bottom bar */
+  #bar { position:fixed; left:0; right:0; bottom:0; display:flex; gap:10px; align-items:center; padding:12px 16px;
+         background:rgba(17,20,24,.96); border-top:1px solid var(--line); backdrop-filter:blur(6px); z-index:6; flex-wrap:wrap; }
+  #bar button { font-weight:600; padding:10px 16px; display:flex; align-items:center; gap:8px; }
+  #bar button kbd { font:11px var(--mono); color:var(--dim); border:1px solid var(--line); border-radius:4px; padding:0 4px; }
+  #bar .go { border-color:var(--ok); color:var(--ok); background:rgba(63,185,80,.07); }
+  #bar .go:hover:not(:disabled) { background:var(--ok); color:var(--bg); }
+  #bar .danger { border-color:var(--bad); color:var(--bad); background:rgba(248,81,73,.06); margin-left:auto; }
+  #bar .danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
+  #bar [hidden] { display:none; }
+  #msg { color:var(--warn); font-size:13px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AUROVAS <span>· Kinova</span></h1>
+  <span id="pills" style="display:contents"></span>
+  <span class="pill plain warn" id="mock" hidden>simulation</span>
+  <button id="stop" title="Space bar">STOP</button>
+</header>
+
+<div id="banner" class="hidden"></div>
+
+<main>
+  <div class="col">
+    <div class="card">
+      <h2>Ultrasound
+        <span class="right row" style="margin:0">
+          <button class="toggle on" data-ov="mask">Mask</button>
+          <button class="toggle on" data-ov="center">Center</button>
+          <button class="toggle" data-ov="grid">Grid</button>
+          <button class="toggle" id="fs" title="Full screen (F, double click)">⛶ Full screen</button>
+        </span>
+      </h2>
+      <div class="screen" id="screen">
+        <canvas id="echo" width="1280" height="720"></canvas>
+        <div class="off" id="echo-off">Ultrasound off</div>
+        <div class="hud">
+          <span id="hud-state">---</span><span id="hud-fz">Fz –</span><span id="hud-time"></span>
+          <button id="hud-exit">✕ Exit</button><button id="hud-stop">STOP</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Force <span class="right dim" id="force-info"></span></h2>
+      <canvas id="force-canvas"></canvas>
+      <div class="fvals">
+        <div class="fval main"><div class="k">Fz [N]</div><div class="v" id="fz">–</div></div>
+        <div class="fval"><div class="k">Fx [N]</div><div class="v" id="fx">–</div></div>
+        <div class="fval"><div class="k">Fy [N]</div><div class="v" id="fy">–</div></div>
+        <div class="fval"><div class="k">target Fz [N]</div><input id="fz-target" type="number" min="0" step="0.5"></div>
+      </div>
+    </div>
+
+    <div class="card"><h2>Log</h2><div id="log"></div></div>
+  </div>
+
+  <div class="col">
+    <div class="card">
+      <h2>State <span class="right dim num" id="runtime"></span></h2>
+      <div id="state-big" class="OFFLINE">---</div>
+      <div id="state-sub">Connecting to the panel...</div>
+    </div>
+
+    <div class="card">
+      <h2>Devices</h2>
+      <div id="devices"></div>
+    </div>
+
+    <div class="card">
+      <h2>Mode <span class="right"><button class="toggle" id="rescan" title="Read the checkpoints again from disk">↻ checkpoints</button></span></h2>
+      <div class="row" id="apps"></div>
+
+      <div id="opts-register" hidden>
+        <div class="opt"><span class="k">dataset</span>
+          <div class="row" style="margin:0"><input id="dataset" style="flex:1;min-width:0">
+            <button class="toggle" id="new-name" title="New name with date and time">↻</button></div></div>
+        <div class="opt"><span class="k">samples</span>
+          <div class="row" style="margin:0"><input id="samples" type="number" min="0" step="100" style="width:90px">
+            <span class="dim">at 10 Hz, 0 = until SAVE EPISODE</span></div></div>
+      </div>
+
+      <div id="opts-force" hidden>
+        <div class="opt"><span class="k">subject</span>
+          <div class="seg"><button data-phantom="1">Phantom</button><button data-phantom="0">Patient</button></div></div>
+        <div class="opt"><span class="k">controller</span><div class="seg" id="controllers"></div></div>
+        <div id="nets"></div>
+        <div class="note" id="ctrl-note"></div>
+      </div>
+
+      <div class="dim" id="app-needs"></div>
+    </div>
+
+    <div class="card">
+      <h2>Robot <span class="right pill" id="p-box">safety box</span></h2>
+      <div class="dim" style="margin-bottom:4px" id="robot-info">Probe tip (arm base frame) inside the safety box</div>
+      <div id="axes"></div>
+    </div>
+  </div>
+</main>
+
+<div id="bar">
+  <button id="b-hand" data-act="hand_guidance">✋ HAND GUIDANCE <kbd>H</kbd></button>
+  <button class="go" id="b-start" data-act="start">▶ START <kbd>S</kbd></button>
+  <button id="b-pause" data-act="pause">⏸ PAUSE <kbd>P</kbd></button>
+  <button id="b-save" data-act="save">💾 SAVE EPISODE</button>
+  <button id="b-tare" data-act="tare">↺ TARE F/T <kbd>T</kbd></button>
+  <button id="b-quit" data-act="quit">⏏ CLOSE</button>
+  <span id="msg"></span>
+  <button class="danger" data-act="stop">⏹ STOP <kbd>␣</kbd></button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let S = null, logSince = 0, msgTimer = null;
+const overlays = { mask:true, center:true, grid:false };
+const forceBuf = [];            // {t, fx, fy, fz}
+const FORCE_WINDOW = 20;        // s
+
+// ------------------------------------------------------------------ API
+async function act(name, extra = {}) {
+  try {
+    const r = await fetch('/api/action', { method:'POST', headers:{'Content-Type':'application/json'},
+                                           body: JSON.stringify({ name, ...extra }) });
+    const j = await r.json();
+    if (!j.ok && j.msg) flash(j.msg);
+    poll(true);
+    return j;
+  } catch (e) { flash('panel not reachable'); }
+}
+function flash(text) {
+  $('msg').textContent = text;
+  clearTimeout(msgTimer); msgTimer = setTimeout(() => $('msg').textContent = '', 5000);
+}
+
+async function poll(once = false) {
+  try {
+    const r = await fetch('/api/state?since=' + logSince);
+    S = await r.json();
+    render();
+  } catch (e) {
+    $('state-big').textContent = 'NO PANEL'; $('state-big').className = 'OFFLINE';
+    $('state-sub').textContent = 'Panel not reachable: is panel.py running?';
+  }
+  if (!once) setTimeout(poll, 100);
+}
+
+// --------------------------------------------------------------- render
+const PHASE_TEXT = { OFFLINE:'OFFLINE', IDLE:'IDLE', READY:'READY', HAND_GUIDANCE:'HAND GUIDANCE', STARTING:'STARTING',
+                     RUNNING:'RUNNING', RECORDING:'RECORDING', PAUSED:'PAUSED', RECOVERY:'RECOVERY' };
+const DEV_TEXT = { off:'off', starting:'starting', on:'on', stopping:'stopping', error:'error' };
+const DEV_PILL = { off:'', starting:'warn', on:'ok', stopping:'warn', error:'bad' };
+
+function render() {
+  $('mock').hidden = !S.mock;
+  $('pills').innerHTML = S.devices.map(d =>
+    `<span class="pill ${DEV_PILL[d.state]}" title="${esc(d.name)}: ${DEV_TEXT[d.state]}">${esc(d.name)}</span>`).join('');
+
+  const ph = S.phase;
+  $('state-big').textContent = PHASE_TEXT[ph] || ph;
+  $('state-big').className = ph;
+  const parts = [];
+  parts.push(S.cpp_state ? 'C++ ' + S.cpp_state : 'C++ not connected');
+  if (S.app) {
+    parts.push(S.apps[S.app].label);
+    if (S.app === 'FORCE') parts.push(S.apps.FORCE.controllers[S.controller].label, S.phantom ? 'phantom' : 'patient');
+    else parts.push(S.dataset);
+  }
+  $('state-sub').textContent = parts.join(' · ');
+  $('runtime').textContent = S.run_time != null ? fmtTime(S.run_time) : '';
+  $('banner').textContent = S.hint ? '⏵ ' + S.hint : '';
+  $('banner').classList.toggle('hidden', !S.hint);
+
+  $('hud-state').textContent = PHASE_TEXT[ph] || ph;
+  $('hud-state').style.color = getComputedStyle($('state-big')).color;
+  $('hud-time').textContent = S.run_time != null ? fmtTime(S.run_time) : '';
+  $('hud-time').hidden = S.run_time == null;
+  $('hud-fz').textContent = S.force.wrench ? `Fz ${S.force.wrench[2].toFixed(1)} / ${S.fz_target.toFixed(1)} N` : 'Fz –';
+
+  renderDevices();
+  renderMode();
+  renderBar();
+  renderRobot();
+  renderForce();
+  renderLog();
+}
+
+function renderDevices() {
+  setHTML('devices', S.devices.map(d => {
+    const can = d.can_start && !d.busy;
+    const dot = d.busy ? 'busy' : d.state;
+    return `<div class="dev">
+      <span class="dot ${dot}"></span>
+      <div><div class="name">${esc(d.name)} <span class="dim">· ${DEV_TEXT[d.state]}</span></div>
+           <div class="detail">${esc(d.info || d.detail)}</div></div>
+      <div class="btns">
+        ${d.actions.map(a => `<button class="extra" data-dev="${d.id}" data-op="device_action" data-label="${esc(a)}" ${d.busy || (d.state !== 'on' && a !== 'Build image') ? 'disabled' : ''}>${esc(a)}</button>`).join('')}
+        <button data-dev="${d.id}" data-op="device_start" ${can && (d.state==='off'||d.state==='error') ? '' : 'disabled'}>${d.can_start ? 'Start' : 'Check'}</button>
+        <button data-dev="${d.id}" data-op="device_stop" ${!d.busy && (d.state==='on'||d.state==='error'||d.state==='starting') ? '' : 'disabled'}>Stop</button>
+      </div>
+    </div>`;
+  }).join(''));
+}
+
+function renderMode() {
+  const busy = !['OFFLINE', 'IDLE', 'READY'].includes(S.phase);
+  const locked = busy && S.phase !== 'HAND_GUIDANCE';      // options can change until START
+  setHTML('apps', Object.entries(S.apps).map(([k, a]) =>
+    `<button data-app="${k}" class="${S.app===k ? 'sel' : ''}" ${busy ? 'disabled' : ''}>${esc(a.label)}</button>`).join(''));
+  $('rescan').disabled = busy;
+  $('opts-register').hidden = S.app !== 'REGISTER';
+  $('opts-force').hidden = S.app !== 'FORCE';
+
+  setValue('dataset', S.dataset); $('dataset').disabled = busy; $('new-name').disabled = busy;
+  setValue('samples', S.samples); $('samples').disabled = locked;
+  setValue('fz-target', S.fz_target); $('fz-target').max = S.fz_max;
+
+  document.querySelectorAll('[data-phantom]').forEach(b => {
+    b.classList.toggle('sel', (b.dataset.phantom === '1') === S.phantom); b.disabled = locked;
+  });
+  if (S.app === 'FORCE') {
+    const ctrls = S.apps.FORCE.controllers;
+    setHTML('controllers', Object.entries(ctrls).map(([k, c]) =>
+      `<button data-ctrl="${k}" class="${k===S.controller ? 'sel' : ''}" ${locked ? 'disabled' : ''}>${esc(c.label)}${c.ready ? '' : '<span class="tag">ML</span>'}</button>`).join(''));
+    const ctrl = ctrls[S.controller];
+    setHTML('nets', ctrl.networks.map(nid => {
+      const n = S.networks[nid];
+      const opts = n.choices.map(c => `<option value="${esc(c.path)}" ${c.path===n.selected ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
+      return `<div class="opt"><span class="k">${esc(n.label)}</span>
+        <select data-net="${nid}" ${locked ? 'disabled' : ''}>${opts || '<option>no checkpoint</option>'}</select>
+        <div class="src" title="${esc(n.selected || '')}">${n.source === 'examples' ? 'example · ' : ''}${esc(n.selected || '')}</div></div>`;
+    }).join(''));
+    $('ctrl-note').textContent = ctrl.ready
+      ? `The panel holds x, y where the probe is at START and asks the C++ for the target Fz (${S.loop_hz} Hz).`
+      : 'Needs the ML client (segmentation / policy), not connected yet: START is disabled.';
+    $('ctrl-note').style.color = ctrl.ready ? 'var(--dim)' : 'var(--warn)';
+  }
+
+  if (S.app) {
+    const byId = Object.fromEntries(S.devices.map(d => [d.id, d]));
+    $('app-needs').innerHTML = 'Needs: ' + S.apps[S.app].needs.map(id => {
+      const d = byId[id]; if (!d) return id;
+      return `<span style="color:var(--${d.state==='on' ? 'ok' : 'warn'})">${esc(d.name)}</span>`;
+    }).join(' · ');
+  } else $('app-needs').textContent = 'Choose what to run.';
+}
+
+function renderBar() {
+  const ph = S.phase, reg = S.cpp_state === 'REGISTER_EPISODE' || (S.app === 'REGISTER' && ph === 'READY');
+  const ctrlReady = S.app !== 'FORCE' || S.apps.FORCE.controllers[S.controller].ready;
+  $('b-hand').disabled = ph !== 'READY';
+  $('b-start').disabled = ph !== 'HAND_GUIDANCE' || !ctrlReady;
+  $('b-start').innerHTML = (reg ? '⏺ RECORD' : '▶ START') + ' <kbd>S</kbd>';
+  $('b-pause').hidden = reg; $('b-tare').hidden = reg;
+  $('b-save').hidden = !reg;
+  $('b-save').disabled = ph !== 'RECORDING';
+  $('b-pause').disabled = !(ph === 'RUNNING' || ph === 'PAUSED');
+  $('b-pause').innerHTML = (ph === 'PAUSED' ? '▶ RESUME' : '⏸ PAUSE') + ' <kbd>P</kbd>';
+  $('b-tare').disabled = !(ph === 'RUNNING' || ph === 'PAUSED');
+  $('b-quit').disabled = !S.app || ph === 'OFFLINE';
+}
+
+function renderRobot() {
+  const R = S.robot, bs = R.box_status, p = $('p-box');
+  p.className = 'right pill ' + (bs ? bs.level : '');
+  p.textContent = bs ? (bs.level === 'bad' ? `outside the box (${bs.axis})` : `box ok · margin ${(bs.margin*100).toFixed(1)} cm`) : 'safety box';
+  $('robot-info').textContent = R.tip ? 'Probe tip (arm base frame) inside the safety box'
+                                      : 'Pose available during hand guidance and force control';
+  $('axes').innerHTML = ['x','y','z'].map((k, i) => {
+    const [lo, hi] = R.box[k];
+    const v = R.tip ? R.tip[i] : null;
+    const pct = v == null ? 0 : Math.min(100, Math.max(0, (v - lo) / (hi - lo) * 100));
+    const m = v == null ? 1 : Math.min(v - lo, hi - v);
+    const col = m < 0 ? 'var(--bad)' : m < 0.02 ? 'var(--warn)' : 'var(--ok)';
+    return `<div class="axis"><b>${k}</b>
+      <div class="bar">${v == null ? '' : `<div class="mark" style="left:${pct}%;background:${col}"></div>`}</div>
+      <span class="num" style="text-align:right">${v == null ? '–' : v.toFixed(3) + ' m'}</span>
+      <span></span><div class="lim"><span>${lo.toFixed(2)}</span><span>${hi.toFixed(2)}</span></div></div>`;
+  }).join('');
+}
+
+function renderForce() {
+  const w = S.force.wrench;
+  if (w) {
+    forceBuf.push({ t:S.time, fx:w[0], fy:w[1], fz:w[2] });
+    $('fx').textContent = w[0].toFixed(2); $('fy').textContent = w[1].toFixed(2); $('fz').textContent = w[2].toFixed(2);
+    $('force-info').textContent = 'last ' + FORCE_WINDOW + ' s';
+  } else {
+    ['fx','fy','fz'].forEach(k => $(k).textContent = '–');
+    $('force-info').textContent = 'during force control';
+  }
+  while (forceBuf.length && S.time - forceBuf[0].t > FORCE_WINDOW) forceBuf.shift();
+  drawForce();
+}
+
+function renderLog() {
+  if (!S.log.length) return;
+  const el = $('log'), atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 20;
+  for (const l of S.log) {
+    const div = document.createElement('div');
+    div.className = l.level;
+    div.innerHTML = `<span class="t">${l.t}</span>`;
+    div.append(l.text);
+    el.append(div);
+    logSince = l.id;
+  }
+  while (el.childElementCount > 400) el.firstChild.remove();
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+function setHTML(id, html) {   // rewrite only on change, and not while a menu inside is open
+  const el = $(id), f = document.activeElement;
+  if (el.dataset.html === html) return;
+  if (f && f.tagName === 'SELECT' && el.contains(f)) return;
+  el.innerHTML = html; el.dataset.html = html;
+}
+function setValue(id, v) { if (document.activeElement !== $(id)) $(id).value = v; }
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+const fmtTime = s => `${String(Math.floor(s/60)).padStart(2,'0')}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+
+// ---------------------------------------------------------- force chart
+function drawForce() {
+  const c = $('force-canvas'), dpr = devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  if (c.width !== W * dpr) { c.width = W * dpr; c.height = H * dpr; }
+  const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  const L = 34, Rm = 8, T = 8, B = 20, pw = W - L - Rm, ph = H - T - B;
+  const target = S ? S.fz_target : 5;
+  const ymin = -2, ymax = Math.max(target * 2, 6, ...forceBuf.map(p => p.fz + 1));
+  const y = v => T + ph - (v - ymin) / (ymax - ymin) * ph;
+  const now = S ? S.time : 0, x = t => L + pw - (now - t) / FORCE_WINDOW * pw;
+
+  g.font = '10px ui-monospace, monospace'; g.fillStyle = '#8b95a3'; g.strokeStyle = '#2c333d'; g.lineWidth = 1;
+  const step = ymax > 12 ? 5 : 2;
+  for (let v = Math.ceil(ymin / step) * step; v <= ymax; v += step) {
+    g.beginPath(); g.moveTo(L, y(v) + .5); g.lineTo(L + pw, y(v) + .5); g.stroke();
+    g.fillText(v, 4, y(v) + 3);
+  }
+  for (let s = 0; s <= FORCE_WINDOW; s += 5) g.fillText(s ? `-${s}s` : 'now', L + pw - s / FORCE_WINDOW * pw - 12, H - 5);
+
+  g.fillStyle = 'rgba(63,185,80,.10)'; g.fillRect(L, y(target + 1), pw, y(target - 1) - y(target + 1));
+  g.strokeStyle = 'rgba(63,185,80,.6)'; g.setLineDash([4, 4]);
+  g.beginPath(); g.moveTo(L, y(target)); g.lineTo(L + pw, y(target)); g.stroke(); g.setLineDash([]);
+
+  const line = (key, color, w) => {
+    g.strokeStyle = color; g.lineWidth = w; g.beginPath();
+    forceBuf.forEach((p, i) => i ? g.lineTo(x(p.t), y(p[key])) : g.moveTo(x(p.t), y(p[key])));
+    g.stroke();
+  };
+  line('fx', '#6b7481', 1); line('fy', '#8a6bb0', 1); line('fz', '#4c8dff', 2);
+}
+
+// ---------------------------------------------- ultrasound (simulation)
+const echo = $('echo'), eg = echo.getContext('2d');
+const EW = 320, EH = 180, ebuf = document.createElement('canvas'); ebuf.width = EW; ebuf.height = EH;
+const ebg = ebuf.getContext('2d'), eimg = ebg.createImageData(EW, EH);
+function drawEcho() {
+  const on = S && S.echo.online && S.echo.source === 'mock';
+  const off = $('echo-off');
+  if (!on) {
+    off.style.display = 'flex';
+    off.textContent = !S || !S.echo.online ? 'Ultrasound off'
+                    : 'Ultrasound connected · live image in the panel: next step (the C++ recorder uses the capture device)';
+    eg.clearRect(0, 0, echo.width, echo.height);
+    return setTimeout(() => requestAnimationFrame(drawEcho), 300);
+  }
+  off.style.display = 'none';
+  const t = performance.now() / 1000;
+  const cx = EW / 2, apex = -30, r0 = 40, r1 = EH + 25, half = 0.62;
+  const vx = cx + 30 * Math.sin(t * 0.35), vy = 95 + 6 * Math.sin(t * 0.8), vr = 22 + 2 * Math.sin(t * 7);
+  const d = eimg.data;
+  for (let j = 0; j < EH; j++) for (let i = 0; i < EW; i++) {
+    const dx = i - cx, dy = j - apex, rr = Math.hypot(dx, dy), a = Math.atan2(dx, dy);
+    let v = 0;
+    if (rr > r0 && rr < r1 && Math.abs(a) < half) {
+      v = 70 + 90 * Math.random() * Math.random();
+      v *= 1 - (rr - r0) / (r1 - r0) * 0.6;
+      if (Math.abs(j - 40 - 4 * Math.sin(i / 30)) < 3) v += 90;
+      const dv = Math.hypot(i - vx, (j - vy) * 1.15);
+      if (dv < vr) v *= 0.12; else if (dv < vr + 3) v += 80;
+    }
+    const k = (j * EW + i) * 4; d[k] = d[k+1] = d[k+2] = v; d[k+3] = 255;
+  }
+  ebg.putImageData(eimg, 0, 0);
+  const sx = echo.width / EW, sy = echo.height / EH, u = echo.width / 640;
+  eg.drawImage(ebuf, 0, 0, echo.width, echo.height);
+  if (overlays.grid) {
+    eg.strokeStyle = 'rgba(255,255,255,.12)'; eg.lineWidth = u;
+    for (let gx = 0; gx <= echo.width; gx += 64 * u) { eg.beginPath(); eg.moveTo(gx, 0); eg.lineTo(gx, echo.height); eg.stroke(); }
+    for (let gy = 0; gy <= echo.height; gy += 64 * u) { eg.beginPath(); eg.moveTo(0, gy); eg.lineTo(echo.width, gy); eg.stroke(); }
+  }
+  if (overlays.mask) {
+    eg.fillStyle = 'rgba(63,185,80,.28)'; eg.strokeStyle = '#3fb950'; eg.lineWidth = 2 * u;
+    eg.beginPath(); eg.ellipse(vx * sx, vy * sy, vr * sx, vr / 1.15 * sy, 0, 0, Math.PI * 2); eg.fill(); eg.stroke();
+  }
+  if (overlays.center) {
+    const px = vx * sx, py = vy * sy, mid = echo.width / 2;
+    eg.strokeStyle = '#d29922'; eg.lineWidth = 1.5 * u;
+    eg.beginPath(); eg.moveTo(px - 9*u, py); eg.lineTo(px + 9*u, py); eg.moveTo(px, py - 9*u); eg.lineTo(px, py + 9*u); eg.stroke();
+    eg.setLineDash([5*u, 5*u]); eg.strokeStyle = 'rgba(76,141,255,.7)';
+    eg.beginPath(); eg.moveTo(mid, 0); eg.lineTo(mid, echo.height); eg.stroke(); eg.setLineDash([]);
+    eg.fillStyle = '#d29922'; eg.font = `${12*u}px ui-monospace, monospace`;
+    eg.fillText(`offset ${((px - mid) / sx / 8).toFixed(1)} mm (simulated)`, 10*u, echo.height - 12*u);
+  }
+  setTimeout(() => requestAnimationFrame(drawEcho), 66);
+}
+
+// --------------------------------------------------------------- events
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b || b.disabled) return;
+  if (b.id === 'stop' || b.id === 'hud-stop') return act('stop');
+  if (b.id === 'fs') return toggleFullscreen();
+  if (b.id === 'hud-exit') return document.exitFullscreen();
+  if (b.id === 'rescan') return act('rescan');
+  if (b.id === 'new-name') { const d = new Date(), p = n => String(n).padStart(2, '0');
+    return act('options', { dataset: `episode_${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}` }); }
+  if (b.dataset.act) return act(b.dataset.act);
+  if (b.dataset.op === 'device_action') return act('device_action', { device: b.dataset.dev, action: b.dataset.label });
+  if (b.dataset.op) return act(b.dataset.op, { device: b.dataset.dev });
+  if (b.dataset.app) return act('select_app', { app: b.dataset.app });
+  if (b.dataset.phantom) return act('options', { phantom: b.dataset.phantom === '1' });
+  if (b.dataset.ctrl) return act('options', { controller: b.dataset.ctrl });
+  if (b.dataset.ov) { overlays[b.dataset.ov] = !overlays[b.dataset.ov]; b.classList.toggle('on'); return; }
+});
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t.dataset.net) act('options', { network: t.dataset.net, path: t.value });
+  if (t.id === 'dataset') act('options', { dataset: t.value });
+  if (t.id === 'samples') act('options', { samples: t.value });
+  if (t.id === 'fz-target') act('options', { fz: t.value });
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.matches('input')) { e.target.blur(); return; }
+  if (e.target.matches('input, select, textarea') || e.metaKey || e.ctrlKey) return;
+  const k = e.key.toLowerCase();
+  if (k === ' ') { e.preventDefault(); return act('stop'); }
+  if (k === 'f') return toggleFullscreen();
+  const map = { s:'b-start', p:'b-pause', h:'b-hand', t:'b-tare' };
+  if (map[k] && !$(map[k]).disabled && !$(map[k]).hidden) act($(map[k]).dataset.act);
+});
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen(); else $('screen').requestFullscreen();
+}
+$('screen').addEventListener('dblclick', toggleFullscreen);
+window.addEventListener('resize', drawForce);
+
+poll();
+requestAnimationFrame(drawEcho);
+</script>
+</body>
+</html>
