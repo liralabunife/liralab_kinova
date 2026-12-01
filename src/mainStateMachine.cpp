@@ -7,6 +7,8 @@
 #include <TerminationHandler.hpp>
 #include <StateMachine.hpp>
 
+#include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -16,15 +18,23 @@ int main(int argc, char** argv)
     std::string urdf = argc > 2 ? argv[2]
                                 : "/home/legion/ROS/kinova_ws/src/liralab_kinova/urdf/gen3_ESAOTE_FTSense.urdf";
 
+    // Ctrl-C: the state machine leaves its state (robot thread stopped, files closed) and ends.
+    // Before the state machine exists (e.g. while connecting to the robot) nothing is running: quit at once.
+    static std::atomic<KinovaLiralab::StateMachine*> machinePtr{nullptr};
     TerminationHandler t;
+    TerminationHandler::RegisterCallback([]() {
+        if (auto m = machinePtr.load()) m->RequestExit();
+        else std::_Exit(130);
+    });
+
+    std::cout << "Connecting to the Kinova..." << std::endl;
     auto robot = std::make_unique<KinovaLiralab::Robot>(urdf);
     KinovaLiralab::CommandServer server(port);
     KinovaLiralab::StateMachine machine(robot.get(), &server);
-
-    // Ctrl-C: the state machine leaves its state (robot thread stopped, files closed) and ends
-    TerminationHandler::RegisterCallback([&machine]() { machine.RequestExit(); });
+    machinePtr = &machine;
 
     machine.Run();
+    machinePtr = nullptr;
     server.Close();
     return 0;
 }

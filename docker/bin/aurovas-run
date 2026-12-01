@@ -5,5 +5,6 @@ BIN=/root/ws/install/liralab_kinova/lib/liralab_kinova/liralab_state_machine
 URDF=${URDF:-/root/ws/src/liralab_kinova/urdf/gen3_ESAOTE_FTSense.urdf}
 [ -x "$BIN" ] || { echo "liralab_state_machine not built: press 'Build C++' (aurovas-build)"; exit 1; }
 if pgrep -f "$BIN" >/dev/null; then echo "liralab_state_machine is already running"; exit 1; fi
+ping -c 1 -W 2 "${KINOVA_IP:-192.168.1.10}" >/dev/null 2>&1 || { echo "Kinova not reachable at ${KINOVA_IP:-192.168.1.10}: cable, power, Jetson network profile 'kinova'"; exit 1; }
 mkdir -p /root/ws/datasets && cd /root/ws/datasets
 exec stdbuf -oL -eL "$BIN" "${PORT:-5026}" "$URDF"

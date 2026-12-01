@@ -24,7 +24,7 @@
       "detail": "C++ state machine (liralab_state_machine, TCP :5026)",
       "requires": ["docker"],
       "start": "docker exec aurovas aurovas-run",
-      "stop": "docker exec aurovas pkill -INT -f liralab_state_machine",
+      "stop": "docker exec aurovas aurovas-stop",
       "check": "@cpp",
       "quiet": "^(<<< (TARGET|TARE)|target z:|Remaining samples:)"
     },
