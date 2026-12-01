@@ -907,7 +907,8 @@ class Panel:
             if not dev:
                 return {"ok": False, "msg": "unknown device"}
             if name == "device_start":
-                off = [self.devices[r].name for r in dev.requires if r in self.devices and self.devices[r].state != "on"]
+                off = [] if dev.sim and not self.mock else \
+                    [self.devices[r].name for r in dev.requires if r in self.devices and self.devices[r].state != "on"]
                 if off:
                     return {"ok": False, "msg": f"{dev.name} needs {', '.join(off)} on first"}
                 self.log(f"{dev.name}: start")
