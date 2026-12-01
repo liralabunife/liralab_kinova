@@ -24,6 +24,7 @@ import random
 import re
 import signal
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -86,7 +87,8 @@ class Device:
     def as_dict(self):
         return {"id": self.id, "name": self.name, "detail": self.detail, "state": self.state, "info": self.info,
                 "can_start": bool(self.start_cmd) or bool(self.check_cmd), "busy": self.busy, "sim": self.sim,
-                "actions": [a["label"] for a in self.actions], "requires": self.requires}
+                "actions": [a["label"] for a in self.actions], "requires": self.requires,
+                "active": [a["label"] for a in self.actions if a["cmd"] == "@ft_live" and self.panel.ft_live.on]}
 
     def start(self):
         (self.mock_start if self.sim else self.real_start)()
@@ -374,6 +376,119 @@ class MlLink:
         return reply.decode(errors="replace").strip()
 
 
+class FtLive:
+    """Live view of the F/T sensor, read by the panel itself on the CAN bus (IIT STRAIN, see ftSenseHandler.cpp).
+
+    Only listens, so it can run next to the C++ (every CAN_RAW socket gets all frames); it sends the start-transmission
+    command (0x20D 07 00) only when the C++ is not using the sensor. Same conversion as CanDevice::GetWrench:
+    value = raw * scale / 2^15 - scale - tare, Fx and Tx sign inverted. Tare = mean of the first 0.3 s (and on TARE).
+    No gravity compensation of the probe (the C++ does it with the robot pose)."""
+
+    def __init__(self, panel, cfg):
+        self.panel = panel
+        self.iface = cfg.get("interface", "pcan0")
+        self.scales = [float(x) for x in cfg.get("scales", [1566, 1776, 2122, 37, 37, 23])]
+        self.on = False
+        self.samples = deque(maxlen=3000)        # (t, fx, fy, fz, tx, ty, tz)
+        self.hz = None
+        self.retare = False
+        self.thread = None
+
+    def start(self):
+        if self.on:
+            return
+        self.on = True
+        self.samples.clear()
+        self.hz = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self, why=None):
+        if self.on:
+            self.on = False
+            self.panel.log("F/T live view stopped" + (f": {why}" if why else ""), "warn" if why else "info")
+
+    def _wrench(self, raw, tare):
+        w = [raw[i] * self.scales[i] / 32768.0 - self.scales[i] - tare[i] for i in range(6)]
+        w[0], w[3] = -w[0], -w[3]
+        return w
+
+    def _frames_sim(self):
+        t0 = time.time()
+        while self.on:
+            time.sleep(0.01)
+            t = time.time() - t0
+            yield [int(32768 + (0.3 * math.sin(t * 1.3) + random.gauss(0, 0.05)) * 32768 / self.scales[0]),
+                   int(32768 + (0.2 * math.cos(t * 0.9) + random.gauss(0, 0.05)) * 32768 / self.scales[1]),
+                   int(32768 + (4 + 3 * math.sin(t * 0.5) + random.gauss(0, 0.08)) * 32768 / self.scales[2]),
+                   32768, 32768, 32768]
+
+    def _frames_can(self):
+        s = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
+        try:
+            s.bind((self.iface,))
+            s.settimeout(0.2)
+            if self.panel.cpp_state not in ("REGISTER_EPISODE", "Z_FORCE_CONTROL", "RECOVERY"):
+                s.send(struct.pack("<IB3x8s", 0x20D, 2, bytes([0x07, 0x00]).ljust(8, b"\0")))
+            raw, have = [0] * 6, set()
+            while self.on:
+                try:
+                    fr = s.recv(16)
+                except socket.timeout:
+                    continue
+                cid, dlc, data = struct.unpack("<IB3x8s", fr)
+                if cid in (0x3DA, 0x3DB) and dlc >= 6:
+                    k = 0 if cid == 0x3DA else 3
+                    for i in range(3):
+                        raw[k + i] = data[2 * i] | (data[2 * i + 1] << 8)
+                    have.add(cid)
+                    if len(have) == 2:
+                        have.clear()
+                        yield list(raw)
+        finally:
+            s.close()
+
+    def _run(self):
+        dev = self.panel.devices.get("ft")
+        sim = dev is not None and dev.sim
+        try:
+            frames = self._frames_sim() if sim else self._frames_can()
+            t_start, first, tare, acc = time.time(), None, [0.0] * 6, []
+            n, t_rate = 0, time.time()
+            self.panel.log(f"F/T live view on {'(simulated)' if sim else self.iface}: tare in 0.3 s, keep the sensor unloaded")
+            gen = iter(frames)
+            while self.on:
+                if dev is not None and dev.state != "on":
+                    return self.stop("F/T sensor off")
+                if first is None and time.time() - t_start > 2.0:
+                    return self.stop("no data from the sensor in 2 s (powered? cable? termination?)")
+                try:
+                    raw = next(gen)
+                except StopIteration:
+                    return
+                now = time.time()
+                first = first or now
+                if self.retare:
+                    self.retare, acc, tare = False, [], [0.0] * 6
+                    first = now
+                if now - first < 0.3:                      # tare: mean of the first 0.3 s
+                    acc.append(self._wrench(raw, [0.0] * 6))
+                    continue
+                if acc:
+                    m = [sum(a[i] for a in acc) / len(acc) for i in range(6)]
+                    m[0], m[3] = -m[0], -m[3]               # back to the raw sign before subtracting
+                    tare, acc = m, []
+                    self.panel.log("F/T live view: tare done")
+                self.samples.append((now, *self._wrench(raw, tare)))
+                n += 1
+                if now - t_rate >= 1.0:
+                    self.hz, n, t_rate = n / (now - t_rate), 0, now
+        except OSError as e:
+            self.stop(f"{self.iface}: {e.strerror or e}")
+        except Exception as e:
+            self.stop(f"{type(e).__name__}: {e}")
+
+
 class FakeStateMachine:
     """Simulation of liralab_state_machine with the same protocol (states, ROBOT lines, lock-step loop)."""
 
@@ -579,6 +694,7 @@ class Panel:
         self.link = (FakeStateMachine(self) if self.sim_robot
                      else CppLink(self, cpp.get("host", "127.0.0.1"), int(cpp.get("port", 5026))))
         self.ml = MlLink(self, self.ml_cfg.get("host", "127.0.0.1"), int(self.ml_cfg.get("port", 5027)))
+        self.ft_live = FtLive(self, cfg.get("ft_live", {}))
         threading.Thread(target=self._force_loop, daemon=True).start()
         self.log("Panel started" + (" in simulation" if mock else " with simulated Kinova and F/T" if sim_robot else ""))
 
@@ -955,6 +1071,15 @@ class Panel:
                 dev.stop()
                 return {"ok": True}
             label = a.get("action")
+            act = next((x for x in dev.actions if x["label"] == label), None)
+            if act and act["cmd"] == "@ft_live":                 # handled by the panel itself
+                if self.ft_live.on:
+                    self.ft_live.stop()
+                elif dev.state != "on":
+                    return {"ok": False, "msg": f"Start the {dev.name} first"}
+                else:
+                    self.ft_live.start()
+                return {"ok": True}
             if dev.sim:
                 self.log(f"{dev.name}: {label} (simulated, nothing run)")
                 return {"ok": True}
@@ -1072,6 +1197,9 @@ class Panel:
             return {"ok": True}
 
         if name == "tare":
+            if self.ft_live.on and self.phase() not in (RUNNING, PAUSED):
+                self.ft_live.retare = True
+                return {"ok": True}
             if self.phase() in (RUNNING, PAUSED):
                 self.pending_tare = True
                 self.log("F/T tare at the next step")
@@ -1111,6 +1239,14 @@ class Panel:
         m = min(margins)
         return {"margin": m, "axis": "xyz"[margins.index(m)], "level": "bad" if m < 0 else "warn" if m < 0.02 else "ok"}
 
+    def force_view(self, ph, fsince):
+        """Force loop: the compensated wrench of the C++ (ROBOT lines). Otherwise the live view of the sensor, if on."""
+        if ph in (RUNNING, PAUSED) or not self.ft_live.on:
+            return {"wrench": self.wrench if ph in (RUNNING, PAUSED) else None, "live": None}
+        new = [list(x[:4]) for x in list(self.ft_live.samples) if x[0] > fsince][-400:]
+        last = self.ft_live.samples[-1] if self.ft_live.samples else None
+        return {"wrench": list(last[1:4]) if last else None, "live": new, "live_hz": self.ft_live.hz}
+
     def loop_rate(self):
         t = [x for x in self.sends if time.time() - x < 5.0]
         return (len(t) - 1) / (t[-1] - t[0]) if len(t) >= 3 and t[-1] > t[0] else None
@@ -1123,7 +1259,7 @@ class Panel:
         except OSError:
             return None
 
-    def snapshot(self, since):
+    def snapshot(self, since, fsince=0.0):
         with self.lock:
             lines = [l for l in self._log if l["id"] > since]
             fresh = self.tip is not None and time.time() - self.t_pose < 1.5
@@ -1156,7 +1292,7 @@ class Panel:
             "devices": [d.as_dict() for d in self.devices.values()],
             "robot": {"tip": self.tip if fresh else None, "box": self.box,
                       "box_status": self.box_status() if fresh else None},
-            "force": {"wrench": self.wrench if ph in (RUNNING, PAUSED) else None},
+            "force": self.force_view(ph, fsince),
             "echo": {"source": "mock" if self.mock else "ml" if self.ml_state in ("loading", "ready", "watching") else "none",
                      "online": bool(self.devices.get("echo") and self.devices["echo"].state == "on")
                                or self.ml_state in ("loading", "ready", "watching")},
@@ -1195,8 +1331,10 @@ def make_handler(panel):
                 else:
                     self._send(200, data, "image/jpeg")
             elif url.path == "/api/state":
-                since = int(parse_qs(url.query).get("since", ["0"])[0])
-                self._send(200, json.dumps(panel.snapshot(since)), "application/json")
+                q = parse_qs(url.query)
+                since = int(q.get("since", ["0"])[0])
+                fsince = float(q.get("fsince", ["0"])[0])
+                self._send(200, json.dumps(panel.snapshot(since, fsince)), "application/json")
             else:
                 self._send(404, "not found", "text/plain")
 

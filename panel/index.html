@@ -84,6 +84,7 @@
   .dev .btns button, .dev .acts button { padding:3px 8px; font-size:12px; }
   .dev .acts { grid-column:2 / 4; display:flex; gap:4px; flex-wrap:wrap; }
   .dev .acts button { color:var(--dim); font-size:11px; padding:2px 7px; }
+  .dev .acts button.live { color:var(--ok); border-color:var(--ok); background:rgba(63,185,80,.08); }
 
   /* ---- mode */
   #apps button { font-weight:600; padding:7px 14px; }
@@ -265,7 +266,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let S = null, logSince = 0, msgTimer = null;
+let S = null, logSince = 0, msgTimer = null, fSince = 0;
 const overlays = { mask:true, center:true, grid:false };
 const forceBuf = [];            // {t, fx, fy, fz}
 const FORCE_WINDOW = 20;        // s
@@ -288,7 +289,7 @@ function flash(text) {
 
 async function poll(once = false) {
   try {
-    const r = await fetch('/api/state?since=' + logSince);
+    const r = await fetch('/api/state?since=' + logSince + '&fsince=' + fSince);
     S = await r.json();
     render();
   } catch (e) {
@@ -356,7 +357,8 @@ function renderDevices() {
         <button data-dev="${d.id}" data-op="device_start" ${can && (d.state==='off'||d.state==='error') ? '' : 'disabled'}>${d.can_start ? 'Start' : 'Check'}</button>
         <button data-dev="${d.id}" data-op="device_stop" ${!d.busy && (d.state==='on'||d.state==='error'||d.state==='starting') ? '' : 'disabled'}>Stop</button>
       </div>
-      ${d.actions.length ? `<div class="acts">${d.actions.map(a => `<button data-dev="${d.id}" data-op="device_action" data-label="${esc(a)}" ${d.busy || (d.state !== 'on' && a !== 'Build image') ? 'disabled' : ''}>${esc(a)}</button>`).join('')}</div>` : ''}
+      ${d.actions.length ? `<div class="acts">${d.actions.map(a => { const on = (d.active || []).includes(a);
+        return `<button class="${on ? 'live' : ''}" data-dev="${d.id}" data-op="device_action" data-label="${esc(a)}" ${d.busy || (d.state !== 'on' && a !== 'Build image') ? 'disabled' : ''}>${on ? '■ ' : ''}${esc(a)}</button>`; }).join('')}</div>` : ''}
     </div>`;
   }).join(''));
 }
@@ -433,12 +435,12 @@ function renderBar() {
   $('b-hand').disabled = ph !== 'READY';
   $('b-start').disabled = ph !== 'HAND_GUIDANCE' || !ctrlReady;
   $('b-start').innerHTML = (reg ? '⏺ RECORD' : '▶ START') + ' <kbd>S</kbd>';
-  $('b-pause').hidden = reg; $('b-tare').hidden = reg;
+  $('b-pause').hidden = reg; $('b-tare').hidden = reg && !S.force.live;
   $('b-save').hidden = !reg;
   $('b-save').disabled = ph !== 'RECORDING';
   $('b-pause').disabled = !(ph === 'RUNNING' || ph === 'PAUSED');
   $('b-pause').innerHTML = (ph === 'PAUSED' ? '▶ RESUME' : '⏸ PAUSE') + ' <kbd>P</kbd>';
-  $('b-tare').disabled = !(ph === 'RUNNING' || ph === 'PAUSED');
+  $('b-tare').disabled = !(ph === 'RUNNING' || ph === 'PAUSED' || S.force.live);
   $('b-quit').disabled = !S.app || ph === 'OFFLINE';
 }
 
@@ -462,14 +464,19 @@ function renderRobot() {
 }
 
 function renderForce() {
-  const w = S.force.wrench;
+  const w = S.force.wrench, live = S.force.live;
+  if (live) {                                   // live view of the sensor: every sample (100 Hz)
+    for (const [t, fx, fy, fz] of live) { forceBuf.push({ t, fx, fy, fz }); fSince = t; }
+  } else fSince = 0;
   if (w) {
-    forceBuf.push({ t:S.time, fx:w[0], fy:w[1], fz:w[2] });
+    if (!live) forceBuf.push({ t:S.time, fx:w[0], fy:w[1], fz:w[2] });
     $('fx').textContent = w[0].toFixed(2); $('fy').textContent = w[1].toFixed(2); $('fz').textContent = w[2].toFixed(2);
-    $('force-info').textContent = 'last ' + FORCE_WINDOW + ' s' + (S.loop.hz ? ` · loop ${S.loop.hz.toFixed(1)} Hz` : '');
+    $('force-info').textContent = live
+      ? `live sensor · ${S.force.live_hz ? S.force.live_hz.toFixed(0) + ' Hz' : '…'} · raw, tare at start (TARE to redo)`
+      : 'last ' + FORCE_WINDOW + ' s' + (S.loop.hz ? ` · loop ${S.loop.hz.toFixed(1)} Hz` : '');
   } else {
     ['fx','fy','fz'].forEach(k => $(k).textContent = '–');
-    $('force-info').textContent = 'during force control';
+    $('force-info').textContent = 'during force control, or Live view of the F/T sensor';
   }
   while (forceBuf.length && S.time - forceBuf[0].t > FORCE_WINDOW) forceBuf.shift();
   drawForce();

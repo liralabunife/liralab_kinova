@@ -1,5 +1,5 @@
 {
-  "_comment": "Panel configuration. {repo} = this repository, {root} = the Aurovas folder that contains it (ACT, datasets, models). devices: shown in the Devices card; in --real mode 'start' runs (kept as a process unless 'oneshot'), 'stop' (optional) runs to stop it, 'check' (exit 0 = on; '@cpp' / '@ml' = panel connected to the state machine / ML server) is polled every 2 s, 'requires' must be on first, 'actions' are extra one-shot buttons. apps: the two blocks of the C++ state machine (REGISTER networks: live segmentation of the recorded frames, display only, needs the ML device); a controller with client 'panel' is run by the panel, with client 'ml' by the ML server (ml/ml_server.py); 'todo' = not available yet. networks: choices found with 'glob' ('examples' when nothing is found or in simulation), 'random' adds random weights with --sim-robot (timing tests). ml.params: the constants of ACT/liralab/liralab_GUI.py.",
+  "_comment": "Panel configuration. {repo} = this repository, {root} = the Aurovas folder that contains it (ACT, datasets, models). devices: shown in the Devices card; in --real mode 'start' runs (kept as a process unless 'oneshot'), 'stop' (optional) runs to stop it, 'check' (exit 0 = on; '@cpp' / '@ml' = panel connected to the state machine / ML server) is polled every 2 s, 'requires' must be on first, 'actions' are extra one-shot buttons. apps: the two blocks of the C++ state machine (REGISTER networks: live segmentation of the recorded frames, display only, needs the ML device); a controller with client 'panel' is run by the panel, with client 'ml' by the ML server (ml/ml_server.py); 'todo' = not available yet. networks: choices found with 'glob' ('examples' when nothing is found or in simulation), 'random' adds random weights with --sim-robot (timing tests). ml.params: the constants of ACT/liralab/liralab_GUI.py. ft_live: the 'Live view' button of the F/T sensor (panel reads the CAN bus itself; scales as the C++).",
   "cpp": {
     "host": "127.0.0.1",
     "port": 5026,
@@ -18,6 +18,10 @@
       "force_limit": 12.0,
       "lowpass_hz": 0.5
     }
+  },
+  "ft_live": {
+    "interface": "pcan0",
+    "scales": [1566, 1776, 2122, 37, 37, 23]
   },
   "devices": [
     {
@@ -64,8 +68,8 @@
       "check": "ip -br link show pcan0 2>/dev/null | awk '{print $2}' | grep -qE '^(UP|UNKNOWN)$'",
       "actions": [
         {
-          "label": "Test sensor",
-          "cmd": "docker exec aurovas /root/ws/src/liralab_kinova/docker/bin/ft-test"
+          "label": "Live view",
+          "cmd": "@ft_live"
         },
         {
           "label": "Probe (all addresses)",
