@@ -108,7 +108,8 @@ z ≥ 20 cm, arm base frame): **the probe sticks out of it**, and nothing checks
 3. **START** (S): 3 s of torque control, tare of the sensor, then the loop at 10 Hz (force chart, HUD in full screen).
 4. **PAUSE** (P) holds the pose, **STOP** / space bar back to START.
 
-Full screen ultrasound: **F** or double click.
+Full screen ultrasound: **F** or double click. **Path 3D** (next to Mask and Center) shows the path of the robot in the current
+phase over the image: drag to rotate, double click to reset. The results window has the path from START.
 
 ## 5. Checkpoints of the networks
 

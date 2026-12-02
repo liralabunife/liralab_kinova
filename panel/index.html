@@ -105,6 +105,9 @@
   .screen { position:relative; width:100%; flex:1 1 0; min-height:0; background:#000; border-radius:8px; overflow:hidden; }
   .screen canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
   .screen .off { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--dim); text-align:center; padding:20px; }
+  .p3d { cursor:grab; touch-action:none; } .p3d:active { cursor:grabbing; }
+  .screen #path3d { position:absolute; left:10px; bottom:10px; width:42%; height:46%; background:rgba(13,16,20,.86); border:1px solid var(--line);
+                    border-radius:10px; object-fit:fill; inset:auto auto 10px 10px; }
   .screen:fullscreen { border-radius:0; }
   .screen .hud { position:absolute; top:12px; left:12px; right:12px; display:none; gap:10px; align-items:center;
                  font:600 14px var(--mono); pointer-events:none; }
@@ -177,8 +180,10 @@
   /* ---- results: aorta found. Over the cards, never over the header (STOP) */
   #found { position:absolute; inset:0; z-index:5; background:rgba(10,12,15,.72); display:flex; align-items:center; justify-content:center; padding:14px; }
   #found .box { background:var(--card); border:1px solid var(--ok); border-radius:14px; box-shadow:0 10px 50px rgba(0,0,0,.6); padding:16px 20px;
-                width:min(980px,100%); max-height:100%; overflow:auto; display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.05fr); gap:12px 22px; }
-  #found h2 { grid-column:1 / 3; margin:0; font-size:20px; color:var(--ok); display:flex; align-items:baseline; gap:12px; }
+                width:min(1330px,100%); max-height:100%; overflow:auto; display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1.05fr); gap:12px 20px; }
+  #f-path { width:100%; aspect-ratio:1; display:block; background:#0d1014; border-radius:10px; }
+  #found .cap { color:var(--dim); font-size:12px; margin-top:6px; }
+  #found h2 { grid-column:1 / -1; margin:0; font-size:20px; color:var(--ok); display:flex; align-items:baseline; gap:12px; }
   #found h2 .dim { font-weight:400; }
   #f-img { width:100%; aspect-ratio:1; object-fit:contain; background:#000; border-radius:10px; display:block; }
   #f-diam { font:700 54px/1 var(--mono); } #f-diam small { font-size:22px; color:var(--dim); font-weight:400; }
@@ -186,7 +191,7 @@
   #found td { padding:5px 0; border-top:1px solid var(--line); } #found td:first-child { color:var(--dim); width:42%; } #found td:last-child { overflow-wrap:anywhere; }
   #f-chart { width:100%; height:90px; display:block; margin-top:10px; }
   #f-warn { color:var(--warn); font-weight:600; margin-top:8px; }
-  #found .foot { grid-column:1 / 3; display:flex; gap:10px; align-items:center; } #found .foot .dim { flex:1; }
+  #found .foot { grid-column:1 / -1; display:flex; gap:10px; align-items:center; } #found .foot .dim { flex:1; }
   #found .foot button { font-weight:600; padding:9px 26px; }
 
   /* ---- commands of the chosen mode: always visible at the bottom of the Mode card */
@@ -230,12 +235,14 @@
           <button class="toggle on" data-ov="mask">Mask</button>
           <button class="toggle on" data-ov="center">Center</button>
           <button class="toggle" data-ov="grid">Grid</button>
+          <button class="toggle" data-ov="path" title="Path of the robot in 3D (drag to rotate)">Path 3D</button>
           <button class="toggle" id="fs" title="Full screen (F, double click)">⛶ Full screen</button>
         </span>
       </h2>
       <div class="screen" id="screen">
         <canvas id="echo" width="1280" height="720"></canvas>
         <div class="off" id="echo-off">Ultrasound off</div>
+        <canvas id="path3d" class="p3d" hidden title="Drag to rotate, double click to reset"></canvas>
         <div class="hud">
           <span id="hud-state">---</span><span id="hud-fz">Fz –</span><span id="hud-ml" hidden></span><span id="hud-time"></span>
           <button id="hud-exit">✕ Exit</button><button id="hud-stop">STOP</button>
@@ -355,7 +362,9 @@
 
   <div id="found" hidden><div class="box">
     <h2>✓ Aorta found <span class="dim" id="f-date"></span></h2>
-    <div><img id="f-img" alt="no image"></div>
+    <div><img id="f-img" alt="no image"><div class="cap">Last segmented image</div></div>
+    <div><canvas id="f-path" class="p3d" title="Drag to rotate, double click to reset"></canvas>
+      <div class="cap">Path of the robot from START · <span style="color:#3fb950">green: aorta in the image</span> · drag to rotate</div></div>
     <div>
       <div class="dim">mean diameter</div>
       <div id="f-diam"></div>
@@ -373,7 +382,8 @@
 <script>
 const $ = id => document.getElementById(id);
 let S = null, logSince = 0, msgTimer = null, fSince = 0;
-const overlays = { mask:true, center:true, grid:false };
+const overlays = { mask:true, center:true, grid:false, path:false };
+const path = { id:0, pts:[] };   // positions of the robot [m]
 const forceBuf = [];            // {t, fx, fy, fz}
 const FORCE_WINDOW = 20;        // s
 
@@ -395,7 +405,7 @@ function flash(text) {
 
 async function poll(once = false) {
   try {
-    const r = await fetch('/api/state?since=' + logSince + '&fsince=' + fSince);
+    const r = await fetch('/api/state?since=' + logSince + '&fsince=' + fSince + '&path=' + path.id + ':' + path.pts.length);
     S = await r.json();
     render();
   } catch (e) {
@@ -451,6 +461,58 @@ function render() {
   renderForce();
   renderLog();
   renderFound();
+  renderPath();
+}
+
+// --------------------------------------------------- path of the robot in 3D
+const views = {};                // per canvas: rotation [rad]
+const VIEW0 = { yaw:-0.75, pitch:0.5 };
+function draw3D(c, pts, color, note) {              // pts [m], arm base frame, z up; color(i) = colour of the segment that ends in i
+  const v = views[c.id] ||= { ...VIEW0 }, dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight, g = c.getContext('2d');
+  if (!W || !H) return;
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+  g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  g.font = '11px ui-monospace, monospace'; g.lineCap = g.lineJoin = 'round';
+  if (!pts.length) { g.fillStyle = '#8b95a3'; g.fillText('No path yet: it appears when the robot moves', 12, 20); return; }
+  const lo = [0,1,2].map(k => Math.min(...pts.map(p => p[k]))), hi = [0,1,2].map(k => Math.max(...pts.map(p => p[k])));
+  const mid = lo.map((a, k) => (a + hi[k]) / 2), size = Math.max(0.02, ...hi.map((a, k) => a - lo[k]));      // at least 2 cm: no zoom on the noise
+  const step = [0.005, 0.01, 0.02, 0.05, 0.1, 0.2].find(s => size / s <= 6) || 0.5;
+  const half = Math.ceil(size / 2 / step + 0.5) * step, floor = lo[2] - size * 0.12;
+  const s = Math.min(W * 0.66, H * 0.84) / (half * 2), cy = Math.cos(v.yaw), sy = Math.sin(v.yaw), cp = Math.cos(v.pitch), sp = Math.sin(v.pitch);
+  const P = p => { const x = p[0] - mid[0], y = p[1] - mid[1], z = p[2] - mid[2];
+    const a = x * cy - y * sy, b = x * sy + y * cy; return [W / 2 + a * s, H / 2 + 6 - (z * cp + b * sp) * s]; };
+  const line = (a, b, col, w = 1) => { const p = P(a), q = P(b); g.strokeStyle = col; g.lineWidth = w; g.beginPath(); g.moveTo(...p); g.lineTo(...q); g.stroke(); };
+  const x0 = mid[0] - half, x1 = mid[0] + half, y0 = mid[1] - half, y1 = mid[1] + half;
+  for (let k = 0; k <= Math.round(2 * half / step); k++) {                // floor grid
+    line([x0 + k * step, y0, floor], [x0 + k * step, y1, floor], '#232a33'); line([x0, y0 + k * step, floor], [x1, y0 + k * step, floor], '#232a33'); }
+  [[[1,0,0], '#f0716a', 'x'], [[0,1,0], '#5fbf6f', 'y'], [[0,0,1], '#6aa4ff', 'z']].forEach(([d, col, name]) => {      // axes in the corner of the floor
+    const o = [x0, y0, floor], e = o.map((a, k) => a + d[k] * half * 0.45); line(o, e, col, 2);
+    const q = P(o.map((a, k) => a + d[k] * half * 0.55)); g.fillStyle = col; g.fillText(name, q[0] - 3, q[1] + 4); });
+  g.strokeStyle = 'rgba(139,149,163,.35)'; g.lineWidth = 1.5; g.beginPath();                                          // shadow on the floor
+  pts.forEach((p, i) => { const q = P([p[0], p[1], floor]); i ? g.lineTo(...q) : g.moveTo(...q); }); g.stroke();
+  for (let i = 1; i < pts.length; i++) line(pts[i-1], pts[i], color(i), 2.5);
+  const end = pts[pts.length - 1]; line(end, [end[0], end[1], floor], 'rgba(210,153,34,.5)');
+  const dot = (p, col, r, t) => { const q = P(p); g.fillStyle = col; g.beginPath(); g.arc(q[0], q[1], r, 0, 7); g.fill(); if (t) g.fillText(t, q[0] + 8, q[1] - 6); };
+  dot(pts[0], '#e6e9ee', 4, pts.length > 1 ? 'start' : ''); dot(end, '#d29922', 5);
+  let len = 0; for (let i = 1; i < pts.length; i++) len += Math.hypot(...pts[i].map((a, k) => a - pts[i-1][k]));
+  const mm = k => { const d = (end[k] - pts[0][k]) * 1000; return (d >= 0 ? '+' : '') + d.toFixed(0); };
+  g.fillStyle = '#c3cad3'; g.fillText(`path ${(len * 1000).toFixed(0)} mm`, 10, 17);
+  g.fillStyle = '#8b95a3'; g.fillText(`from start x ${mm(0)} y ${mm(1)} z ${mm(2)} mm`, 10, 32); g.fillText(`grid ${step * 1000} mm${note || ''}`, 10, H - 9);
+}
+function renderPath() {
+  const n = S.path;
+  if (n.id !== path.id || n.from === 0) { path.id = n.id; path.pts = n.pts; }
+  else if (n.from === path.pts.length) path.pts.push(...n.pts);          // two answers can overlap: only the points that follow
+  $('path3d').hidden = !overlays.path;
+  if (overlays.path) draw3D($('path3d'), path.pts, () => '#4c8dff');
+}
+const drawFoundPath = () => { const F = S && S.found; if (F) draw3D($('f-path'), F.path, i => F.d[i] > F.limit ? '#3fb950' : '#4c8dff'); };
+for (const id of ['path3d', 'f-path']) {
+  const c = $(id), redraw = () => id === 'f-path' ? drawFoundPath() : S && renderPath();
+  c.addEventListener('pointerdown', e => { c.setPointerCapture(e.pointerId); });
+  c.addEventListener('pointermove', e => { if (!(e.buttons & 1)) return; const v = views[id] ||= { ...VIEW0 };
+    v.yaw += e.movementX * 0.01; v.pitch = Math.min(1.5, Math.max(-0.2, v.pitch + e.movementY * 0.01)); redraw(); });
+  c.addEventListener('dblclick', e => { e.stopPropagation(); views[id] = { ...VIEW0 }; redraw(); });       // not the full screen
 }
 
 let foundSeen;                   // id of the last result shown; a page opened later does not pop up old ones
@@ -478,6 +540,7 @@ function showFound() {
     ['subject', F.subject], ['segmentation', F.seg], ['policy', F.policy],
   ].map(([k, v]) => `<tr><td>${k}</td><td>${esc(v)}</td></tr>`).join('');
   $('found').hidden = false;
+  drawFoundPath();
   const c = $('f-chart'), dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight, g = c.getContext('2d');
   c.width = W * dpr; c.height = H * dpr; g.scale(dpr, dpr);
   const T = F.t[F.t.length - 1] || 1, hi = Math.max(F.limit * 1.5, ...F.d) * 1.1, x = t => 30 + t / T * (W - 38), y = v => H - 16 - v / hi * (H - 24);

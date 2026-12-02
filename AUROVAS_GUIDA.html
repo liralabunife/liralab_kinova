@@ -128,6 +128,7 @@ panel/aurovas-panel.sh start</code></pre></div>
 <tr><td><kbd>Spazio</kbd></td><td><b>STOP</b>: ferma tutto e torna in IDLE (circa 2 secondi)</td></tr>
 <tr><td><kbd>H</kbd></td><td>HAND GUIDANCE</td></tr><tr><td><kbd>S</kbd></td><td>START oppure RECORD</td></tr>
 <tr><td><kbd>P</kbd></td><td>PAUSE / RESUME</td></tr><tr><td><kbd>F</kbd></td><td>ecografo a tutto schermo</td></tr></table></div>
+<p><b>Path 3D</b>, accanto a Mask e Center, mostra sopra l'ecografo il percorso del robot nella fase in corso. Si ruota trascinando, con un doppio clic torna alla vista iniziale.</p>
 <p>Mentre scrivi in un campo di testo la barra spaziatrice non fa STOP: usa il pulsante rosso.</p>
 
 <h2 id="braccio">5. Muovere il braccio</h2>
@@ -152,7 +153,7 @@ panel/aurovas-panel.sh start</code></pre></div>
 <li><b>Image source</b>: <code>video0</code> è l'ecografo. Controlla anche la <b>Policy</b>: di base è AAA_13 · 100000.</li>
 <li><b>HAND GUIDANCE</b>: appoggia appena la sonda. La prima volta le reti si caricano in circa 30 secondi, poi vedi l'aorta in verde.</li>
 <li><b>START</b>: circa 3 secondi di assestamento, la tara, poi la policy guida la sonda.</li>
-<li>Quando trova l'aorta (diametro sopra 9 mm in 10 immagini) il braccio si ferma e compare <b>Aorta found</b> con i risultati. <b>🎯 Result</b> riapre l'ultimo.</li></ol>
+<li>Quando trova l'aorta (diametro sopra 9 mm in 10 immagini) il braccio si ferma e compare <b>Aorta found</b> con i risultati e il percorso in 3D dallo START. <b>🎯 Result</b> riapre l'ultimo.</li></ol>
 <div class="note"><strong>I risultati non vengono salvati.</strong> <p>Resta solo l'ultimo, finché non si riavvia il pannello: annota il diametro o fai uno screenshot.</p></div>
 <div class="note"><strong>Con un video come Image source il braccio si muove davvero.</strong> <p>Segue le immagini del video, non quello che c'è sotto la sonda: solo sul fantoccio.</p></div>
 <p><b>Constant force</b> tiene la sonda ferma e preme con la forza scritta in <i>push</i>. Il sensore legge una spinta come <b>Fz negativa</b>: 5 N di spinta = Fz −5.</p>

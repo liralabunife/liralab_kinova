@@ -812,6 +812,7 @@ class Panel:
         self.ml_last = None                          # {"diameter", "ms", "frames_ok", "done"} of the last step
         self.result = None                           # last "aorta found" message
         self.found, self.found_jpg = None, None      # results of the last run that found the aorta, and its image
+        self.path, self.path_id = [], 1              # positions [x, y, z] of the current phase (drawn by the page), new id = new path
         self.steps = []                              # policy run: (time, diameter, pose + wrench) of every step
 
         self.scan_networks()
@@ -969,6 +970,9 @@ class Panel:
                 return
             with self.lock:
                 self.tip, self.rot, self.t_pose = v[0:3], v[3:12], time.time()
+                if len(v) >= 15 and not self.loop_active and self.cpp_state == "Z_FORCE_CONTROL":
+                    self.new_path()                          # force control starts here
+                self.add_path(v[0:3])
                 if len(v) >= 15:
                     self.wrench = v[12:15]
                     self.robot_vals = v[0:15]
@@ -995,6 +999,8 @@ class Panel:
         if kind == "STATE":
             self.joints = None
             prev, self.cpp_state = self.cpp_state, rest
+            if rest in ("REGISTER_EPISODE", "MANUAL") or (rest == "Z_FORCE_CONTROL" and prev != "RECOVERY"):
+                self.new_path()                              # in START the last path stays
             if rest in ("START", "EXIT"):
                 if self.stopping:
                     self.app, self.controller = None, None
@@ -1012,11 +1018,32 @@ class Panel:
             self.log(rest)
             if rest.startswith("Recording") and not rest.startswith("Recording stopped"):
                 self.recording, self.t_run = True, time.time()
+                self.new_path()
             return
         if kind == "ERROR":
             self.log("C++: " + rest, "warn")
             return
         self.log(f"C++: {line}")
+
+    def new_path(self):
+        self.path, self.path_id = [], self.path_id + 1
+
+    def add_path(self, p):
+        if self.path and math.dist(p, self.path[-1]) < 0.0003:        # still: nothing to draw
+            return
+        self.path.append([round(x, 5) for x in p])
+        if len(self.path) > 4000:                                     # long hand guidance: half of the points is enough
+            self.path, self.path_id = self.path[::2], self.path_id + 1
+
+    def path_view(self, known):
+        """New points for a page that has 'known' = "id:count"."""
+        pid, pts = self.path_id, self.path
+        try:
+            kid, n = (int(x) for x in known.split(":"))
+        except ValueError:
+            kid, n = 0, 0
+        start = n if kid == pid and n <= len(pts) else 0
+        return {"id": pid, "from": start, "pts": pts[start:]}
 
     def on_disconnect(self):
         if self.cpp_state is not None:
@@ -1184,7 +1211,8 @@ class Panel:
             "seg": self.checkpoint_label(self.selected.get("seg_aorta") or "?"),
             "policy": self.checkpoint_label(self.selected.get("policy") or "?"),
             "source": os.path.basename(src), "live": src.startswith("/dev/"), "image": self.found_jpg is not None,
-            "t": [round(s[0] - self.steps[0][0], 2) for s in self.steps], "d": [round(s[1], 2) for s in self.steps], "limit": limit}
+            "t": [round(s[0] - self.steps[0][0], 2) for s in self.steps], "d": [round(s[1], 2) for s in self.steps], "limit": limit,
+            "path": [[round(x, 5) for x in s[2][0:3]] for s in self.steps]}
 
     def echo_jpeg_file(self):
         """The newest segmented image of the ML server."""
@@ -1678,7 +1706,7 @@ class Panel:
         except OSError:
             return None
 
-    def snapshot(self, since, fsince=0.0):
+    def snapshot(self, since, fsince=0.0, path=""):
         self.preview.viewer = time.time()
         with self.lock:
             lines = [l for l in self._log if l["id"] > since]
@@ -1724,6 +1752,7 @@ class Panel:
             "loop": {"hz": self.loop_rate() if ph in (RUNNING, PAUSED) else None},
             "result": self.result,
             "found": self.found,
+            "path": self.path_view(path),
             "log": lines,
         }
 
@@ -1769,7 +1798,7 @@ def make_handler(panel):
                 q = parse_qs(url.query)
                 since = int(q.get("since", ["0"])[0])
                 fsince = float(q.get("fsince", ["0"])[0])
-                self._send(200, json.dumps(panel.snapshot(since, fsince)), "application/json")
+                self._send(200, json.dumps(panel.snapshot(since, fsince, q.get("path", [""])[0])), "application/json")
             else:
                 self._send(404, "not found", "text/plain")
 
