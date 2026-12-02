@@ -32,7 +32,7 @@ The panel is at **http://&lt;jetson address&gt;:8095**. Use the address that wor
 | From | Address |
 |---|---|
 | a PC on the lab cable / hub network | `http://10.10.10.5:8095` |
-| anywhere, with Tailscale on the same account as the Jetson | `http://100.79.218.71:8095` |
+| anywhere, with Tailscale on the same account as the Jetson | `http://100.102.53.110:8095` |
 | the lab Wi-Fi | the Wi-Fi address changes: `ssh` in and run `hostname -I` |
 
 For the commands below you also need `ssh` access to the Jetson (user `jetsonliralab`; ask the lab for the key, there is
