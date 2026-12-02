@@ -1,5 +1,5 @@
 {
-  "_comment": "Panel configuration. {repo} = this repository, {root} = the Aurovas folder that contains it (ACT, datasets, models). devices: shown in the Devices card; in --real mode 'start' runs (kept as a process unless 'oneshot'), 'stop' (optional) runs to stop it, 'check' (exit 0 = on; '@cpp' / '@ml' = panel connected to the state machine / ML server) is polled every 2 s, 'requires' must be on first, 'actions' are extra one-shot buttons. apps: the two blocks of the C++ state machine (REGISTER networks: live segmentation of the recorded frames, display only, needs the ML device); a controller with client 'panel' is run by the panel, with client 'ml' by the ML server (ml/ml_server.py); 'todo' = not available yet. networks: choices found with 'glob' ('examples' when nothing is found or in simulation), 'random' adds random weights with --sim-robot (timing tests). ml.params: the constants of ACT/liralab/liralab_GUI.py. ft_live: the 'Live view' button of the F/T sensor (panel reads the CAN bus itself; scales as the C++).",
+  "_comment": "Panel configuration. {repo} = this repository, {root} = the Aurovas folder that contains it (ACT, datasets, models). devices: shown in the Devices card; in --real mode 'start' runs (kept as a process unless 'oneshot'), 'stop' (optional) runs to stop it, 'check' (exit 0 = on; '@cpp' / '@ml' = panel connected to the state machine / ML server) is polled every 2 s, 'requires' must be on first, 'actions' are extra one-shot buttons. apps: the two blocks of the C++ state machine (REGISTER networks: live segmentation of the recorded frames, display only, needs the ML device); a controller with client 'panel' is run by the panel, with client 'ml' by the ML server (ml/ml_server.py); 'todo' = not available yet. networks: choices found with 'glob' ('examples' only in simulation), 'random' adds random weights with --sim-robot (timing tests). ml.params: the constants of ACT/liralab/liralab_lerobot_control.py, except force_limit (N the policy can ask for): 15 here, 12 there. ft_live: the 'Live view' button of the F/T sensor (panel reads the CAN bus itself; scales as the C++).",
   "cpp": {
     "host": "127.0.0.1",
     "port": 5026,
@@ -15,7 +15,7 @@
       "pixel_to_mm": 0.5556,
       "min_diameter": 9.0,
       "frames_to_success": 10,
-      "force_limit": 12.0,
+      "force_limit": 15.0,
       "lowpass_hz": 0.5
     }
   },
@@ -172,7 +172,7 @@
         "{root}/models/seg_aorta/*.pth",
         "/home/legion/PycharmProjects/ACT/ACT_refactor/segmentation_models/hardsmeg/*.pth"
       ],
-      "default": "HarD-MSEG-best_v3.pth",
+      "default": "HarD-MSEG-best_v2.pth",
       "default_phantom": "HarD-MSEG-best_PHANTOM_v2.pth",
       "examples": [
         "/home/legion/PycharmProjects/ACT/ACT_refactor/segmentation_models/hardsmeg/HarD-MSEG-best_v3.pth",
@@ -202,6 +202,13 @@
     "x": [0.18, 0.54],
     "y": [-0.3, 0.22],
     "z": [0.3, 0.63]
+  },
+  "manual": {
+    "_comment": "Kinova card. points: joint angles saved from the page (with a simulated robot: <name>_sim.json). Box, joint limits and the 30 deg/s maximum are in the C++ (StateMachine.hpp, RunManual).",
+    "points": "{root}/kinova_points.json",
+    "steps": [1, 2, 5, 10],
+    "speeds": [2, 5, 10, 15, 20, 30],
+    "speed": 10
   },
   "force_target": 5.0,
   "force_max": 12.0

@@ -54,7 +54,7 @@ panel/aurovas-panel.sh stop      # the containers keep running
 ## 4. Use the panel
 
 The page fits one screen: ultrasound and force on the left, state / mode / robot in the middle, devices and log on
-the right, the command bar at the bottom. The yellow line at the top always says what to do next. **STOP** (top right,
+the right, the commands (HAND GUIDANCE, START, ...) at the bottom of the Mode card. The yellow line at the top always says what to do next. **STOP** (top right,
 or the space bar) stops whatever is running and brings the C++ back to START.
 
 ### Start the devices (Devices card, in this order)
@@ -62,12 +62,23 @@ or the space bar) stops whatever is running and brings the C++ back to START.
 1. **Docker**: starts the `aurovas` container. *Build C++* compiles the C++ after a change of the code.
 2. **F/T sensor**: brings up the CAN bus of the PCAN (`pcan0`, 1 Mbit/s).
    **Live view** plots the sensor live in the Force chart (about 100 Hz). The tare is done in the first 0.3 s, so keep
-   the sensor unloaded; *TARE F/T* in the bottom bar redoes it. If nothing arrives in 2 s the log says so: check the
+   the sensor unloaded; stop and start the Live view to redo it. If nothing arrives in 2 s the log says so: check the
    supply, the cable and the termination. *Probe (all addresses)* looks for the sensor at every CAN address and bitrate.
 3. **Kinova Gen3**: starts the C++ state machine (it connects to the robot; it stops at once if `192.168.1.10` does not
    answer). The state goes from OFFLINE to IDLE.
 4. **Ultrasound**: checks the capture card.
 5. **ML (GPU)**: starts the segmentation / policy server (about 30 s the first time).
+
+### Move the Kinova by hand or joint by joint (Kinova card, under the log)
+
+- **Manual control**: takes the arm and shows the 7 joints, with step (1-10°) and speed (2-30 °/s).
+- **Hand guidance**: hold the button on the wrist and move the arm; press it again to turn it off. This is the robot's
+  own guidance, not the *HAND GUIDANCE* (H) of the Mode card, which leaves the arm free without any button.
+- **Points**: *Save point* stores the current pose (also during hand guidance), *Go* moves there. They are kept in
+  `~/Code/Aurovas/kinova_points.json`.
+
+**STOP** or the space bar stops the arm and leaves manual control. The moves keep the flange in a box (x 0…60, y ±60,
+z ≥ 20 cm, arm base frame): **the probe sticks out of it**, and nothing checks the bed or the patient.
 
 ### Register an episode (dataset for imitation learning)
 
@@ -78,17 +89,24 @@ or the space bar) stops whatever is running and brings the C++ back to START.
    ML (GPU) on, the ultrasound card shows the newest frame segmented.
 4. **SAVE EPISODE**: writes the CSV and goes back to START. Episodes are in `~/Code/Aurovas/datasets/<name>/`.
 
+### See the recordings
+
+**📁 Recordings** (Mode card): list of the episodes, images with play / slider, forces and tip position of each sample.
+*Open folder* shows all the images of the episode in a new tab; *CSV* and *Download .zip* copy it to your computer.
+
 ### Force control
 
 1. Mode **Force control**, subject Phantom / Patient, controller:
-   - **Constant force**: the probe stays where it is at START and presses with the target Fz of the Force card.
+   - **Constant force**: the probe stays where it is at START and presses with the *push* of the Force card (N).
+     The sensor reads a push as a **negative Fz**: 5 N of push = Fz −5.
    - **Policy (IL)**: segmentation + ACT policy move the probe and set the force; the run stops by itself when the
-     aorta is found (diameter > 9 mm in 10 frames). Needs ML (GPU). Choose image source, segmentation and policy.
+     aorta is found (diameter > 9 mm in 10 frames).
+     A window then shows the results (diameter, time, push, position, image); *🎯 Result* in the Mode card opens it again. Needs ML (GPU). Choose image source, segmentation and policy.
    - **Grid search**: not available yet (needs a GRID state in the C++).
 2. **HAND GUIDANCE** (H): put the probe on the belly by hand. With Policy (IL) the networks load now and the
    segmented ultrasound appears.
 3. **START** (S): 3 s of torque control, tare of the sensor, then the loop at 10 Hz (force chart, HUD in full screen).
-4. **PAUSE** (P) holds the pose, **TARE F/T** (T), **STOP** / space bar back to START.
+4. **PAUSE** (P) holds the pose, **STOP** / space bar back to START.
 
 Full screen ultrasound: **F** or double click.
 

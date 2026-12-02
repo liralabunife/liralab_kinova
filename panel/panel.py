@@ -16,7 +16,9 @@ The panel is the client of liralab_state_machine (TCP, see PROTOCOL.md) and answ
 """
 
 import argparse
+import csv
 import glob
+import html
 import json
 import math
 import os
@@ -28,6 +30,7 @@ import struct
 import subprocess
 import threading
 import time
+import zipfile
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -46,6 +49,7 @@ RUNNING = "RUNNING"            # force loop running
 RECORDING = "RECORDING"        # episode being recorded
 PAUSED = "PAUSED"              # force loop: panel not answering, robot holds its pose
 RECOVERY = "RECOVERY"
+MANUAL = "MANUAL"              # arm only: joints, hand guidance (wrist button), points
 
 
 def expand(cmd):
@@ -381,7 +385,7 @@ class FtLive:
 
     Only listens, so it can run next to the C++ (every CAN_RAW socket gets all frames); it sends the start-transmission
     command (0x20D 07 00) only when the C++ is not using the sensor. Same conversion as CanDevice::GetWrench:
-    value = raw * scale / 2^15 - scale - tare, Fx and Tx sign inverted. Tare = mean of the first 0.3 s (and on TARE).
+    value = raw * scale / 2^15 - scale - tare, Fx and Tx sign inverted. Tare = mean of the first 0.3 s.
     No gravity compensation of the probe (the C++ does it with the robot pose)."""
 
     def __init__(self, panel, cfg):
@@ -391,7 +395,6 @@ class FtLive:
         self.on = False
         self.samples = deque(maxlen=3000)        # (t, fx, fy, fz, tx, ty, tz)
         self.hz = None
-        self.retare = False
         self.thread = None
 
     def start(self):
@@ -471,9 +474,6 @@ class FtLive:
                     continue
                 now = time.time()
                 first = first or now
-                if self.retare:
-                    self.retare, acc, tare = False, [], [0.0] * 6
-                    first = now
                 if now - first < 0.3:                      # tare: mean of the first 0.3 s
                     acc.append(self._wrench(raw, [0.0] * 6))
                     continue
@@ -492,6 +492,73 @@ class FtLive:
             self.stop(f"{type(e).__name__}: {e}")
 
 
+class EchoPreview:
+    """Raw ultrasound image while nobody else uses the capture card: echo_preview.py in the aurovas container.
+    The C++ recorder and the ML server open the card themselves, so stop() must come before them."""
+    RUN = "/dev/shm/aurovas_preview.run"
+    OUT = "/dev/shm/aurovas_echo_preview.jpg"
+    CMD = ["docker", "exec", "aurovas", "python3", "/root/ws/src/liralab_kinova/panel/echo_preview.py"]
+
+    def __init__(self, panel):
+        self.panel = panel
+        self.proc = None
+        self.lock = threading.Lock()
+        self.hold = 0.0                  # not started again before this time
+        self.viewer = 0.0                # last time a page asked for the state
+        if not panel.mock:
+            threading.Thread(target=self._loop, daemon=True).start()
+
+    def wanted(self):
+        p = self.panel
+        on = all(d in p.devices and p.devices[d].state == "on" and not p.devices[d].sim for d in ("docker", "echo"))
+        ml_run = p.ctrl().get("client") == "ml" and p.cpp_state in ("Z_FORCE_CONTROL", "RECOVERY")
+        return (on and time.time() - self.viewer < 5 and p.cpp_state != "REGISTER_EPISODE" and not ml_run
+                and p.ml_state not in ("loading", "ready", "watching"))
+
+    def _touch(self):
+        with open(self.RUN, "w"):
+            pass
+
+    def _loop(self):
+        while True:
+            time.sleep(0.5)
+            try:
+                with self.lock:
+                    running = self.proc is not None and self.proc.poll() is None
+                    if not self.wanted() or time.time() < self.hold:
+                        if running:
+                            self._end()
+                        continue
+                    self._touch()
+                    if not running:
+                        self.hold = time.time() + 3 if self.proc is not None else 0.0      # it ended by itself: wait a little
+                        self.proc = None if self.hold else subprocess.Popen(
+                            self.CMD, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as e:
+                self.panel.log(f"Ultrasound preview: {e}", "warn")
+                self.hold = time.time() + 30
+
+    def _end(self):
+        try:
+            os.remove(self.RUN)
+        except OSError:
+            pass
+        if self.proc is None:
+            return True
+        try:
+            self.proc.wait(4)
+        except subprocess.TimeoutExpired:
+            return False
+        self.proc = None
+        return True
+
+    def stop(self):
+        """Frees the capture card. False if the preview did not end."""
+        with self.lock:
+            self.hold = time.time() + 5
+            return self._end()
+
+
 class FakeStateMachine:
     """Simulation of liralab_state_machine with the same protocol (states, ROBOT lines, lock-step loop)."""
 
@@ -507,6 +574,8 @@ class FakeStateMachine:
         self.target_xy = None
         self.tare = 0.0
         self.dataset = ''
+        self.q = [0.0, 15.0, 180.0, -130.0, 0.0, 55.0, 90.0]
+        self.goal, self.speed, self.hand = None, 10.0, False
         self.t0 = time.time()
         self.lock = threading.Lock()
         threading.Thread(target=self._run, daemon=True).start()
@@ -556,6 +625,19 @@ class FakeStateMachine:
                     self.tip[i] += random.gauss(0, s) * dt * 6
                 if int(time.time() * 5) != int((time.time() - dt) * 5):
                     self._emit(self._pose())
+            if self.state == "MANUAL":
+                if self.hand:
+                    self.q = [a + random.gauss(0, 2) * dt for a in self.q]
+                elif self.goal:
+                    d = [(g - a + 180) % 360 - 180 for g, a in zip(self.goal, self.q)]
+                    big = max(abs(x) for x in d)
+                    k = min(1.0, self.speed / 1.5 * dt / big) if big > 0 else 1.0
+                    self.q = [(a + x * k + 180) % 360 - 180 for a, x in zip(self.q, d)]
+                    if k >= 1.0:
+                        self.goal = None
+                        self._emit("INFO Move done")
+                self._emit("JOINTS " + "".join(f"{a:.6f};" for a in self.q) + f"{int(self.goal is not None)};{int(self.hand)};0;")
+                self._emit(self._pose())
             if self.loop:   # PID pulling the contact force towards the target, x/y towards the TARGET
                 self.fz += (self.target_fz - self.fz) * min(1.0, dt * 2.0)
                 if self.target_xy:
@@ -572,7 +654,8 @@ class FakeStateMachine:
             return True
         if cmd == "QUIT":
             if s != "START":
-                self.loop = self.recording = False
+                self.loop = self.recording = self.hand = False
+                self.goal = None
                 self.fz = 0.0
                 if s == "REGISTER_EPISODE":
                     self._emit("INFO Recording stopped, partial episode saved")
@@ -586,8 +669,34 @@ class FakeStateMachine:
                 self._emit("INFO Hand guidance on. RECORD [samples] to start recording, STOP_RECORD to save, QUIT to leave")
             elif cmd == "FORCE":
                 self._set_state("Z_FORCE_CONTROL", "Hand guidance on: position the probe on the belly, then RUN")
+            elif cmd == "MANUAL":
+                self._set_state("MANUAL", "Manual control: JOG, MOVE, HAND ON (wrist button), QUIT to leave")
             else:
                 self._emit(f"ERROR unknown command in START: {cmd}")
+        elif s == "MANUAL":
+            if cmd == "HAND":
+                self.hand, self.goal = arg == "ON", None
+                self._emit("INFO Hand guidance " + ("on: hold the button on the wrist and move the arm" if self.hand
+                                                    else "off: the arm holds this pose"))
+            elif cmd == "HALT":
+                self.goal = None
+                self._emit("INFO Move stopped")
+            elif cmd == "CLEAR_FAULTS":
+                self._emit("INFO Faults cleared")
+            elif cmd in ("JOG", "MOVE"):
+                v = [float(x) for x in arg.split(";") if x]
+                if self.hand or self.goal:
+                    self._emit(f"ERROR {cmd} refused: " + ("hand guidance is on" if self.hand else "a move is running"))
+                    return True
+                self.speed = v[-1]
+                if cmd == "JOG":
+                    goal = list(self.q)
+                    goal[int(v[0]) - 1] += v[1]
+                else:
+                    goal = v[:7]
+                self.goal = goal
+            else:
+                self._emit(f"ERROR unknown command in MANUAL: {cmd}")
         elif s == "REGISTER_EPISODE":
             if cmd == "RECORD" and not self.recording:
                 self.recording = True
@@ -663,7 +772,17 @@ class Panel:
         self.selected, self.user_picked, self.choices = {}, set(), {}
         self.dataset = self.new_dataset_name()
         self.samples = 0
-        self.fz_target = float(cfg.get("force_target", 5.0))
+        self.fz_target = float(cfg.get("force_target", 5.0))     # N of push, positive; the sensor reads a push as Fz < 0
+
+        # manual control of the arm (Kinova card)
+        self.man_cfg = cfg.get("manual", {})
+        self.speed = float(self.man_cfg.get("speed", 10))
+        self.points_file = os.path.normpath(expand(self.man_cfg.get("points", "{root}/kinova_points.json")))
+        if self.sim_robot:                            # never mix simulated points with the real ones
+            self.points_file = re.sub(r"(\.json)?$", "_sim.json", self.points_file, count=1)
+        self.points = self.load_points()
+        self.joints = None                            # {"q": [deg x7], "moving", "hand", "fault"} of the last JOINTS line
+        self.t_joints = 0.0
 
         # what the state machine is doing
         self.cpp_state = None
@@ -671,8 +790,8 @@ class Panel:
         self.loop_active = False
         self.recording = False
         self.paused = False
+        self.stopping = False            # STOP sent: back to IDLE (no mode chosen) when the C++ is in START
         self.t_run = None
-        self.pending_tare = False
         self.awaiting_reply = False
         self.next_send = 0.0
         self.hold = None                 # (x, y) kept by the constant-force controller
@@ -692,12 +811,17 @@ class Panel:
         self.ml_begun = False
         self.ml_last = None                          # {"diameter", "ms", "frames_ok", "done"} of the last step
         self.result = None                           # last "aorta found" message
+        self.found, self.found_jpg = None, None      # results of the last run that found the aorta, and its image
+        self.steps = []                              # policy run: (time, diameter, pose + wrench) of every step
 
         self.scan_networks()
         self.link = (FakeStateMachine(self) if self.sim_robot
                      else CppLink(self, cpp.get("host", "127.0.0.1"), int(cpp.get("port", 5026))))
         self.ml = MlLink(self, self.ml_cfg.get("host", "127.0.0.1"), int(self.ml_cfg.get("port", 5027)))
         self.ft_live = FtLive(self, cfg.get("ft_live", {}))
+        self._rec_cache = {}
+        self._rec_last = (None, -1)
+        self.preview = EchoPreview(self)
         threading.Thread(target=self._force_loop, daemon=True).start()
         self.log("Panel started" + (" in simulation" if mock else " with simulated Kinova and F/T" if sim_robot else ""))
 
@@ -733,7 +857,7 @@ class Panel:
             pats = [pats] if isinstance(pats, str) else pats
             paths = [] if self.mock else sorted({p for g in pats for p in glob.glob(expand(g), recursive=True)})
             source = "disk"
-            if not paths:
+            if not paths and self.mock:                       # example names only in simulation: never for the real robot
                 paths, source = [expand(p) for p in net.get("examples", [])], "examples"
             items = [{"path": p, "label": self.checkpoint_label(p)} for p in paths]
             if net.get("random") and self.sim_robot:          # timing tests without trained weights
@@ -769,6 +893,8 @@ class Panel:
             return STARTING if self.run_sent else HAND
         if s == "RECOVERY":
             return RECOVERY
+        if s == "MANUAL":
+            return MANUAL
         return OFFLINE
 
     def ctrl(self):
@@ -777,12 +903,19 @@ class Panel:
             return {}
         return self.apps["FORCE"].get("controllers", {}).get(self.controller, {})
 
+    def missing_networks(self):
+        """Labels of the networks of the selected controller without a checkpoint on the disk."""
+        return [self.networks[n]["label"] for n in self.ctrl().get("networks", [])
+                if self.ctrl().get("client") == "ml" and not self.selected.get(n)]
+
     def missing_devices(self, app):
         needs = list(self.apps[app]["needs"]) + (self.ctrl().get("needs", []) if app == "FORCE" else [])
         return [self.devices[d].name for d in needs if d in self.devices and self.devices[d].state != "on"]
 
     def hint(self):
         ph = self.phase()
+        if self.stopping:
+            return "Stopping..."
         if ph == OFFLINE:
             if self.devices.get("docker") and self.devices["docker"].state != "on":
                 return "Start the Docker container, then the Kinova"
@@ -803,6 +936,14 @@ class Panel:
                 return {"loading": "Loading the networks...", "error": "ML: " + self.ml_info}.get(
                     self.ml_state, "ML server not connected")
             return "Probe on the belly? START begins force control"
+        if ph == MANUAL:
+            j = self.joints or {}
+            if j.get("fault"):
+                return "Kinova in fault: Clear fault in the Kinova card"
+            if j.get("hand"):
+                return "Hold the wrist button and move the arm"
+            return "Arm moving: STOP to stop it" if j.get("moving") else \
+                "Manual control of the Kinova"
         return {STARTING: "Torque control settling, force sensor tare...",
                 RECORDING: "Recording: SAVE EPISODE when done",
                 PAUSED: "Paused: the robot holds its pose. RESUME or STOP",
@@ -842,9 +983,21 @@ class Panel:
                     self.hold = (v[0], v[1])      # latest pose before the loop: where the probe is held
                     self.pose0 = v[0:12]
             return
+        if kind == "JOINTS":
+            try:
+                v = [float(x) for x in rest.split(";") if x]
+            except ValueError:
+                return
+            if len(v) >= 10:
+                self.joints = {"q": v[0:7], "moving": bool(v[7]), "hand": bool(v[8]), "fault": bool(v[9])}
+                self.t_joints = time.time()
+            return
         if kind == "STATE":
+            self.joints = None
             prev, self.cpp_state = self.cpp_state, rest
             if rest in ("START", "EXIT"):
+                if self.stopping:
+                    self.app, self.controller = None, None
                 self.reset_run()
                 self.ml_release()
                 if prev == "REGISTER_EPISODE":
@@ -869,12 +1022,13 @@ class Panel:
         if self.cpp_state is not None:
             self.log("State machine disconnected", "warn")
         self.cpp_state = None
+        self.joints = None
         self.reset_run()
         self.ml_release()
 
     def reset_run(self):
         self.run_sent = self.loop_active = self.recording = self.paused = False
-        self.awaiting_reply = self.pending_tare = False
+        self.awaiting_reply = self.stopping = False
         self.t_run = None
         self.wrench = None
         self.robot_vals = None
@@ -907,6 +1061,7 @@ class Panel:
                 key = self.ml_request_cfg()
                 self.ml_state, self.ml_info = "loading", "loading..."
                 self.log("ML: loading the networks and the image source")
+                self.preview.stop()                  # the ML server opens the capture card
                 reply = self.ml.request("LOAD " + key, timeout=300) or "ERROR no ML server"
                 ok = reply.startswith("OK")
                 self.ml_key = key if ok else None
@@ -973,12 +1128,6 @@ class Panel:
     def _ml_step(self):
         """Policy controller: one STEP to the ML server for every ROBOT line, the action as TARGET (<= loop_hz)."""
         v = self.robot_vals
-        if self.pending_tare:
-            self._wait_until(self.next_send)
-            self.pending_tare = False
-            self.next_send = time.time() + 1.0 / self.loop_hz
-            self.link.send("TARE")
-            return
         if not self.ml_begun:
             if not self.pose0:
                 return self.ml_fail("no initial pose")
@@ -987,6 +1136,7 @@ class Panel:
                 return self.ml_fail(r)
             self.ml_begun = True
             self.result = None
+            self.steps = []
         r = self.ml.request("STEP " + "".join(f"{x:.6f};" for x in v), 3)
         if not r or not r.startswith("ACTION "):
             return self.ml_fail(r)
@@ -995,14 +1145,10 @@ class Panel:
             x, y, z, fz, diam, ms, nok, done = a[0], a[1], a[2], a[3], a[4], a[5], int(a[6]), bool(a[7])
         except (IndexError, ValueError):
             return self.ml_fail(r)
+        self.steps.append((time.time(), a[8] if len(a) > 8 else diam, list(v)))
         self.ml_last = {"diameter": diam, "ms": ms, "frames_ok": nok, "done": done}
-        # safety: x, y inside the box, |fz| <= force_max (z comes from the force PID of the C++)
-        bx, by = self.box["x"], self.box["y"]
-        cx, cy = min(max(x, bx[0]), bx[1]), min(max(y, by[0]), by[1])
-        if (cx, cy) != (x, y) and not getattr(self, "_clip_warned", False):
-            self._clip_warned = True
-            self.log(f"Policy target outside the safety box: clipped to x={cx:.3f} y={cy:.3f}", "warn")
-        fz = min(max(fz, -self.fz_max), self.fz_max)
+        # The action goes to the C++ as it is, like liralab_lerobot_control.py -> main.cpp. The limits are the ones of those
+        # files: +-12 N in the ML server (force_limit), the box in Robot::SetEquilibriumPose.
         self._wait_until(self.next_send)
         if not self._loop_ok():
             if self.paused and self.cpp_state == "Z_FORCE_CONTROL":
@@ -1012,11 +1158,41 @@ class Panel:
             secs = time.time() - (self.t_run or time.time())
             self.result = f"Aorta found: mean diameter {diam:.1f} mm in {secs:.1f} s"
             self.log(self.result)
-            self.send("QUIT")
+            self.send("QUIT")                        # the arm first, then the report
+            self.make_report(diam, secs)
             return
         self.next_send = time.time() + 1.0 / self.loop_hz
         self.sends.append(time.time())
-        self.link.send(f"TARGET {cx:.4f};{cy:.4f};{z:.4f};{fz:.2f}")
+        self.link.send(f"TARGET {x:.4f};{y:.4f};{z:.4f};{fz:.4f}")
+
+    def make_report(self, diameter, secs):
+        """Results window of the page: aorta found."""
+        limit = float(self.ml_cfg.get("params", {}).get("min_diameter", 9.0))
+        ok = [s for s in self.steps if s[1] > limit]             # the frames that make the mean diameter
+        if not ok:
+            return
+        mean = lambda xs: sum(xs) / len(xs)
+        end, start = self.steps[-1][2], self.steps[0][2]
+        src = self.selected.get("source") or ""
+        self.found_jpg = self.echo_jpeg_file()
+        self.found = {
+            "id": time.time(), "date": time.strftime("%d/%m/%Y %H:%M:%S"), "seconds": secs, "steps": len(self.steps),
+            "diameter": diameter, "dmin": min(s[1] for s in ok), "dmax": max(s[1] for s in ok), "frames": len(ok),
+            "push": mean([-s[2][14] for s in ok]), "push_max": max(-s[2][14] for s in self.steps),      # a push is Fz < 0
+            "tip": end[0:3], "moved": [end[i] - start[i] for i in range(3)],
+            "subject": "Phantom" if self.phantom else "Patient",
+            "seg": self.checkpoint_label(self.selected.get("seg_aorta") or "?"),
+            "policy": self.checkpoint_label(self.selected.get("policy") or "?"),
+            "source": os.path.basename(src), "live": src.startswith("/dev/"), "image": self.found_jpg is not None,
+            "t": [round(s[0] - self.steps[0][0], 2) for s in self.steps], "d": [round(s[1], 2) for s in self.steps], "limit": limit}
+
+    def echo_jpeg_file(self):
+        """The newest segmented image of the ML server."""
+        try:
+            with open(os.path.join(self.ml_cfg.get("frames", "/dev/shm"), "aurovas_echo.jpg"), "rb") as f:
+                return f.read()
+        except OSError:
+            return None
 
     def _force_loop(self):
         """Answers every ROBOT line of the loop with one command, at most loop_hz."""
@@ -1036,19 +1212,139 @@ class Panel:
                 continue
             self.next_send = now + 1.0 / self.loop_hz
             self.awaiting_reply = False
-            if self.pending_tare:
-                self.pending_tare = False
-                self.link.send("TARE")
-                continue
             x, y = self.hold if self.hold else self.tip[0:2]
             z = self.tip[2] if self.tip else 0.0
             self.sends.append(now)
-            self.link.send(f"TARGET {x:.4f};{y:.4f};{z:.4f};{self.fz_target:.2f}")
+            # Fz < 0 = the probe pushes (how the sensor is mounted; same sign as the recordings and the policy).
+            # A positive target would lift the arm.
+            self.link.send(f"TARGET {x:.4f};{y:.4f};{z:.4f};{-self.fz_target:.2f}")
+
+    # ------------------------------------------------------- manual control
+    def load_points(self):
+        try:
+            with open(self.points_file) as f:
+                return [p for p in json.load(f) if len(p["q"]) == 7]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.log(f"{self.points_file}: {e}. Kept as .bad", "bad")
+            try:
+                os.replace(self.points_file, self.points_file + ".bad")
+            except OSError:
+                pass
+            return []
+
+    def save_points(self):
+        with open(self.points_file + ".tmp", "w") as f:
+            json.dump(self.points, f, indent=1)
+        os.replace(self.points_file + ".tmp", self.points_file)
+
+    def wait_for(self, cond, timeout):
+        t = time.time() + timeout
+        while time.time() < t:
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def joints_fresh(self):
+        return self.joints is not None and time.time() - self.t_joints < 1.0
+
+    def manual_enter(self):
+        """C++ in MANUAL with the joint angles arriving. Returns '' or the reason why not."""
+        if self.phase() in (IDLE, READY):
+            self.send("MANUAL")
+            self.wait_for(lambda: self.cpp_state == "MANUAL", 3)
+        if self.cpp_state is None:
+            return "Start the Kinova first"
+        if self.cpp_state != "MANUAL":
+            return "Manual control not available: STOP the current run (or Build C++ if it is an old version)"
+        return "" if self.wait_for(self.joints_fresh, 2) else "No joint angles from the Kinova"
+
+    def manual_leave(self):
+        """Back to START, before another mode."""
+        if self.cpp_state != "MANUAL":
+            return True
+        self.send("QUIT")
+        return self.wait_for(lambda: self.cpp_state == "START", 4)
+
+    def manual_action(self, name, a):
+        if name == "manual_speed":
+            v = float(a.get("speed", 0))
+            if v not in self.man_cfg.get("speeds", []):
+                return {"ok": False, "msg": "unknown speed"}
+            self.speed = v
+            return {"ok": True}
+        if name == "manual_point_del":
+            i = int(a.get("i", -1))
+            if not 0 <= i < len(self.points) or self.points[i]["name"] != a.get("label"):
+                return {"ok": False, "msg": "The list of points has changed: try again"}
+            self.log(f"Point '{self.points.pop(i)['name']}' deleted")
+            self.save_points()
+            return {"ok": True}
+        if name == "manual_exit":
+            return {"ok": True} if self.manual_leave() else {"ok": False, "msg": "The state machine did not go back to START"}
+
+        # Motion commands never enter MANUAL by themselves: after a STOP a late click must not move the arm.
+        if name in ("manual_jog", "manual_go") and self.cpp_state != "MANUAL":
+            return {"ok": False, "msg": "Press Manual control first"}
+        err = self.manual_enter()
+        if err:
+            return {"ok": False, "msg": err}
+        j = self.joints or {}
+        if name == "manual_enter":
+            return {"ok": True}
+        if name == "manual_hand":
+            self.send("HAND ON" if a.get("on") else "HAND OFF")
+            return {"ok": True}
+        if name == "manual_clear":
+            self.send("CLEAR_FAULTS")
+            return {"ok": True}
+        if name == "manual_point_save":
+            if j.get("moving"):
+                return {"ok": False, "msg": "The arm is moving: wait, then save the point"}
+            label = str(a.get("label") or "").strip()[:30]
+            if not label:
+                n = len(self.points) + 1
+                while any(p["name"] == f"P{n}" for p in self.points):
+                    n += 1
+                label = f"P{n}"
+            if any(p["name"] == label for p in self.points):
+                return {"ok": False, "msg": f"Point '{label}' exists: choose another name or delete it"}
+            self.points.append({"name": label, "q": [round(x, 3) for x in j["q"]]})
+            self.save_points()
+            self.log(f"Point '{label}' saved")
+            return {"ok": True}
+        if j.get("hand"):
+            return {"ok": False, "msg": "Turn hand guidance off first"}
+        if j.get("moving"):
+            return {"ok": False, "msg": "The arm is moving"}
+        if name == "manual_jog":
+            joint, deg = int(a.get("joint", 0)), float(a.get("deg", 0))
+            if not 1 <= joint <= 7 or abs(deg) not in self.man_cfg.get("steps", []):
+                return {"ok": False, "msg": "wrong joint or step"}
+            self.send(f"JOG {joint};{deg:g};{self.speed:g}")
+            return {"ok": True}
+        if name == "manual_go":
+            i = int(a.get("i", -1))
+            if not 0 <= i < len(self.points) or self.points[i]["name"] != a.get("label"):
+                return {"ok": False, "msg": "The list of points has changed: try again"}
+            self.log(f"Kinova: to point '{self.points[i]['name']}'")
+            self.send("MOVE " + "".join(f"{x:.3f};" for x in self.points[i]["q"]) + f"{self.speed:g}")
+            return {"ok": True}
+        return {"ok": False, "msg": f"unknown action: {name}"}
 
     # -------------------------------------------------------------- actions
     def action(self, a):
-        name = a.get("name")
-        busy = self.phase() not in (OFFLINE, IDLE, READY)
+        name = a.get("name") or ""
+        if name.startswith("manual_"):
+            return self.manual_action(name, a)
+        if name in ("select_app", "hand_guidance") and self.phase() == MANUAL:
+            if (self.joints or {}).get("moving"):
+                return {"ok": False, "msg": "The arm is moving: STOP it first"}
+            if not self.manual_leave():
+                return {"ok": False, "msg": "The state machine did not go back to START"}
+        busy = self.phase() not in (OFFLINE, IDLE, READY, MANUAL)
 
         if name in ("device_start", "device_stop", "device_action"):
             dev = self.devices.get(a.get("device"))
@@ -1106,8 +1402,8 @@ class Panel:
                 except (TypeError, ValueError):
                     return {"ok": False, "msg": "target force: not a number"}
                 self.fz_target = min(max(fz, 0.0), self.fz_max)
-                self.log(f"Target force {self.fz_target:.1f} N")
-            locked = self.phase() not in (OFFLINE, IDLE, READY, HAND)      # options can change until START
+                self.log(f"Target push {self.fz_target:.1f} N (Fz = {-self.fz_target:.1f})")
+            locked = self.phase() not in (OFFLINE, IDLE, READY, HAND, MANUAL)      # options can change until START
             display_only = self.cpp_state == "REGISTER_EPISODE" and set(a) <= {"name", "phantom", "network", "path"}
             if locked and not display_only and any(k in a for k in ("phantom", "controller", "network", "samples")):
                 return {"ok": False, "msg": "Not while running"}
@@ -1156,11 +1452,15 @@ class Panel:
                     return {"ok": False, "msg": "Dataset name: letters, digits, _ . - only"}
                 if not self.mock and os.path.exists(os.path.join(self.datasets_dir, self.dataset)):
                     return {"ok": False, "msg": f"Dataset '{self.dataset}' exists (the C++ would delete its images): choose another name"}
+                if not self.preview.stop():          # the C++ opens the capture card
+                    return {"ok": False, "msg": "The ultrasound preview does not free the capture card: try again"}
                 self.send(f"REGISTER {self.dataset}")
             else:
                 todo = self.ctrl().get("todo")
                 if todo:
                     return {"ok": False, "msg": todo}
+                if "Segmentation" in self.missing_networks():     # without a policy: live segmentation only, START is refused
+                    return {"ok": False, "msg": "No segmentation checkpoint: copy it, then press checkpoints"}
                 self.hold = self.pose0 = None
                 self.result = None
                 self.send("FORCE")
@@ -1180,9 +1480,10 @@ class Panel:
             if ctrl.get("client") == "ml":
                 if not self.ml.connected:
                     return {"ok": False, "msg": "ML server not connected: start it in Devices"}
+                if self.missing_networks():                  # also if the controller was changed during hand guidance
+                    return {"ok": False, "msg": "No checkpoint for: " + ", ".join(self.missing_networks())}
                 if self.ml_state != "ready":
                     return {"ok": False, "msg": "Networks not loaded yet" if self.ml_state == "loading" else f"ML: {self.ml_info}"}
-                self._clip_warned = False
             self.run_sent = True
             self.send("RUN")
             return {"ok": True}
@@ -1199,24 +1500,15 @@ class Panel:
                 self.log("Paused: robot holds its pose" if self.paused else "Resumed")
             return {"ok": True}
 
-        if name == "tare":
-            if self.ft_live.on and self.phase() not in (RUNNING, PAUSED):
-                self.ft_live.retare = True
-                return {"ok": True}
-            if self.phase() in (RUNNING, PAUSED):
-                self.pending_tare = True
-                self.log("F/T tare at the next step")
-                return {"ok": True}
-            return {"ok": False, "msg": "Tare is done by the C++ when force control starts"}
-
         if name in ("stop", "quit"):
             if self.cpp_state not in (None, "START"):
                 self.log("STOP: back to START" if name == "stop" else "Closing the run", "bad" if name == "stop" else "info")
+                self.stopping = name == "stop"
                 self.send("QUIT")
-            elif name == "quit":
-                self.app = None
-            elif name == "stop":
-                self.log("STOP (nothing running)")
+            else:
+                self.app, self.controller = None, None
+                if name == "stop":
+                    self.log("STOP (nothing running)")
             return {"ok": True}
 
         return {"ok": False, "msg": f"unknown action: {name}"}
@@ -1254,15 +1546,140 @@ class Panel:
         t = [x for x in self.sends if time.time() - x < 5.0]
         return (len(t) - 1) / (t[-1] - t[0]) if len(t) >= 3 and t[-1] > t[0] else None
 
-    def echo_jpeg(self, raw=False):
-        name = os.path.join(self.ml_cfg.get("frames", "/dev/shm"), "aurovas_echo_raw.jpg" if raw else "aurovas_echo.jpg")
+    # ----------------------------------------------------------- recordings
+    def rec_dir(self, name):
+        """Folder of a recording, None if the name is not one."""
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name or "") or name.startswith("."):
+            return None
+        d = os.path.join(self.datasets_dir, name)
+        return d if os.path.isdir(d) else None
+
+    @staticmethod
+    def rec_images(d):
         try:
-            with open(name, "rb") as f:
+            idx = [int(e.name[4:-4]) for e in os.scandir(os.path.join(d, "image")) if re.fullmatch(r"img_\d+\.png", e.name)]
+        except OSError:
+            return []
+        return sorted(idx)
+
+    def rec_rows(self, name):
+        with open(os.path.join(self.rec_dir(name), name + ".csv"), newline="") as f:
+            return list(csv.DictReader(f))
+
+    def recordings(self):
+        out = []
+        try:
+            names = [e.name for e in os.scandir(self.datasets_dir) if e.is_dir() and self.rec_dir(e.name)]
+        except OSError:
+            names = []
+        for name in names:
+            d = self.rec_dir(name)
+            active = self.cpp_state == "REGISTER_EPISODE" and name == self.dataset
+            try:
+                st = os.stat(os.path.join(d, name + ".csv"))
+                key = (st.st_mtime, st.st_size)
+            except OSError:
+                st, key = None, None
+            if active or name not in self._rec_cache or self._rec_cache[name][0] != key:
+                samples, secs = 0, 0.0
+                try:
+                    rows = self.rec_rows(name)
+                    samples, secs = len(rows), float(rows[-1]["timestamp"]) if rows else 0.0
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+                self._rec_cache[name] = (key, {"samples": samples, "seconds": secs, "images": len(self.rec_images(d))})
+            t = st.st_mtime if st else os.stat(d).st_mtime
+            out.append({"name": name, "t": t, "date": time.strftime("%d/%m/%Y %H:%M", time.localtime(t)), "active": active,
+                        **self._rec_cache[name][1]})
+        return {"folder": self.datasets_dir, "list": sorted(out, key=lambda r: -r["t"])}
+
+    def rec_data(self, name):
+        d = self.rec_dir(name)
+        if not d:
+            return None
+        keys = {"t": "timestamp", "fx": "xForce", "fy": "yForce", "fz": "zForce", "x": "x", "y": "y", "z": "z"}
+        data = {k: [] for k in keys}
+        try:
+            for r in self.rec_rows(name):
+                vals = {k: float(r[c]) for k, c in keys.items()}
+                for k, v in vals.items():
+                    data[k].append(v if math.isfinite(v) else 0.0)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass                                             # still being written or broken: what could be read
+        return {"name": name, "path": d, "images": self.rec_images(d), **data}
+
+    def rec_page(self, name):
+        """The folder of a recording as a web page."""
+        d, n = self.rec_dir(name), html.escape(name)
+        csv_link = f'<a href="{n}.csv" download>{n}.csv</a> · ' if os.path.isfile(os.path.join(d, name + ".csv")) else ""
+        imgs = "".join(f'<a href="image/img_{i}.png" target="_blank"><img loading="lazy" src="image/img_{i}.png"><br>img_{i}.png</a>'
+                       for i in self.rec_images(d))
+        return (f'<!doctype html><meta charset="utf-8"><title>{n}</title><style>body{{background:#111418;color:#e6e9ee;'
+                'font:14px system-ui;margin:16px}a{color:#4c8dff;text-decoration:none}#g{display:grid;gap:10px;margin-top:14px;'
+                'grid-template-columns:repeat(auto-fill,minmax(190px,1fr))}#g a{font-size:11px;color:#8b95a3}'
+                '#g img{width:100%;aspect-ratio:765/475;background:#000;border-radius:6px}</style>'
+                + f'<h3>{n}</h3><div>{csv_link}<a href="{n}.zip">download everything (.zip)</a></div>'
+                  f'<p style="color:#8b95a3">{html.escape(d)}</p><div id="g">{imgs or "No images."}</div>')
+
+    # ------------------------------------------------------ ultrasound image
+    def newest_recorded(self):
+        """Newest complete img_N.png of the episode being recorded (the C++ numbers them without gaps)."""
+        d = os.path.join(self.datasets_dir, self.dataset, "image")
+        name, n = self._rec_last
+        if name != self.dataset:
+            n = -1
+        while os.path.exists(os.path.join(d, f"img_{n + 1}.png")):
+            n += 1
+        self._rec_last = (self.dataset, n)
+        for k in (n, n - 1):                                  # the last one may still be being written
+            try:
+                with open(os.path.join(d, f"img_{k}.png"), "rb") as f:
+                    f.seek(-8, os.SEEK_END)
+                    if f.read(4) == b"IEND":
+                        return f.name
+            except OSError:
+                pass
+        return None
+
+    def raw_echo(self):
+        """Path of the newest image without networks, or None."""
+        if self.phase() == RECORDING:
+            return self.newest_recorded()
+        path = "/dev/shm/aurovas_echo_rec.jpg" if self.cpp_state == "REGISTER_EPISODE" else EchoPreview.OUT
+        try:
+            return path if time.time() - os.stat(path).st_mtime < 2 else None
+        except OSError:
+            return None
+
+    def echo_source(self):
+        if self.mock:
+            return "mock"
+        if self.cpp_state == "REGISTER_EPISODE":             # segmented only while recording: before, the live image of the C++
+            try:
+                fresh = time.time() - os.stat(os.path.join(self.ml_cfg.get("frames", "/dev/shm"), "aurovas_echo.jpg")).st_mtime < 2
+            except OSError:
+                fresh = False
+            if self.ml_state == "watching" and self.phase() == RECORDING and fresh:
+                return "ml"
+        elif self.ml_state in ("loading", "ready", "watching"):
+            return "ml"
+        return "raw" if self.raw_echo() else "none"
+
+    def echo_path(self, raw=False):
+        src = self.echo_source()
+        if src == "ml":
+            return os.path.join(self.ml_cfg.get("frames", "/dev/shm"), "aurovas_echo_raw.jpg" if raw else "aurovas_echo.jpg")
+        return self.raw_echo() if src == "raw" else None
+
+    def echo_jpeg(self, raw=False):
+        try:
+            with open(self.echo_path(raw) or "", "rb") as f:
                 return f.read()
         except OSError:
             return None
 
     def snapshot(self, since, fsince=0.0):
+        self.preview.viewer = time.time()
         with self.lock:
             lines = [l for l in self._log if l["id"] > since]
             fresh = self.tip is not None and time.time() - self.t_pose < 1.5
@@ -1295,8 +1712,10 @@ class Panel:
             "devices": [d.as_dict() for d in self.devices.values()],
             "robot": {"tip": self.tip if fresh else None, "box": self.box,
                       "box_status": self.box_status() if fresh else None},
+            "manual": {"joints": self.joints if self.joints_fresh() else None, "points": self.points, "speed": self.speed,
+                       "speeds": self.man_cfg.get("speeds", []), "steps": self.man_cfg.get("steps", [])},
             "force": self.force_view(ph, fsince),
-            "echo": {"source": "mock" if self.mock else "ml" if self.ml_state in ("loading", "ready", "watching") else "none",
+            "echo": {"source": self.echo_source(),
                      "online": bool(self.devices.get("echo") and self.devices["echo"].state == "on")
                                or self.ml_state in ("loading", "ready", "watching")},
             "ml": {"connected": self.ml.connected, "state": self.ml_state, "info": self.ml_info,
@@ -1304,6 +1723,7 @@ class Panel:
                    "need": int(self.ml_cfg.get("params", {}).get("frames_to_success", 10))},
             "loop": {"hz": self.loop_rate() if ph in (RUNNING, PAUSED) else None},
             "result": self.result,
+            "found": self.found,
             "log": lines,
         }
 
@@ -1332,7 +1752,19 @@ def make_handler(panel):
                 if data is None:
                     self._send(404, "no image", "text/plain")
                 else:
-                    self._send(200, data, "image/jpeg")
+                    self._send(200, data, "image/png" if data[:4] == b"\x89PNG" else "image/jpeg")
+            elif url.path == "/api/echo.stream":
+                self._echo_stream("raw=1" in (url.query or ""))
+            elif url.path == "/api/found.jpg":
+                data = panel.found_jpg
+                self._send(200 if data else 404, data or "no image", "image/jpeg" if data else "text/plain")
+            elif url.path == "/api/recordings":
+                self._send(200, json.dumps(panel.recordings()), "application/json")
+            elif url.path == "/api/recording":
+                r = panel.rec_data(parse_qs(url.query).get("name", [""])[0])
+                self._send(200 if r else 404, json.dumps(r), "application/json")
+            elif url.path.startswith("/recordings/"):
+                self._recording_file(url.path[len("/recordings/"):])
             elif url.path == "/api/state":
                 q = parse_qs(url.query)
                 since = int(q.get("since", ["0"])[0])
@@ -1340,6 +1772,67 @@ def make_handler(panel):
                 self._send(200, json.dumps(panel.snapshot(since, fsince)), "application/json")
             else:
                 self._send(404, "not found", "text/plain")
+
+        def _echo_stream(self, raw):
+            """Every new image as 4 bytes of length (big endian) + JPEG / PNG; length 0 = nothing new for 1 s.
+            One connection for all: no round trip per image. On a slow link images are skipped, not queued."""
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.settimeout(10)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            last, t = None, time.time()
+            try:
+                while True:
+                    path = panel.echo_path(raw)
+                    try:
+                        key = (path, os.stat(path).st_mtime_ns) if path else None
+                        if key and key != last:
+                            with open(path, "rb") as f:
+                                data = f.read()
+                            last, t = key, time.time()
+                            self.wfile.write(struct.pack(">I", len(data)) + data)
+                    except FileNotFoundError:
+                        pass
+                    if time.time() - t > 1:
+                        t = time.time()
+                        self.wfile.write(struct.pack(">I", 0))
+                    time.sleep(0.015)
+            except OSError:
+                pass                                                       # page closed
+
+        def _recording_file(self, rest):
+            """/recordings/<name>/ (page), <name>.csv, <name>.zip, image/img_N.png: nothing else is served."""
+            name, _, item = rest.partition("/")
+            d = panel.rec_dir(name)
+            if not d:
+                return self._send(404, "not found", "text/plain")
+            if item == "":
+                return self._send(200, panel.rec_page(name), "text/html; charset=utf-8")
+            if item == name + ".zip":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="{name}.zip"')
+                self.end_headers()
+                try:
+                    with zipfile.ZipFile(self.wfile, "w", zipfile.ZIP_STORED) as z:      # PNG: already compressed
+                        if os.path.isfile(os.path.join(d, name + ".csv")):
+                            z.write(os.path.join(d, name + ".csv"), f"{name}/{name}.csv")
+                        for i in panel.rec_images(d):
+                            z.write(os.path.join(d, "image", f"img_{i}.png"), f"{name}/image/img_{i}.png")
+                except OSError:
+                    pass                                                                  # download cancelled
+                return
+            if item != name + ".csv" and not re.fullmatch(r"image/img_\d+\.png", item):
+                return self._send(404, "not found", "text/plain")
+            try:
+                with open(os.path.join(d, item), "rb") as f:
+                    data = f.read()
+            except OSError:
+                return self._send(404, "not found", "text/plain")
+            self._send(200, data, "image/png" if item.endswith(".png") else "text/csv; charset=utf-8")
 
         def do_POST(self):
             if self.path != "/api/action":
@@ -1393,6 +1886,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        panel.preview.stop()
         if panel.cpp_state not in (None, "START"):
             panel.link.send("QUIT")
 

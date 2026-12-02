@@ -35,6 +35,7 @@ import math
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -218,7 +219,8 @@ class Policy:
             self.policy = ACTPolicy(cfg)
             self.pre = self.post = None
         else:
-            from lerobot.policies import make_pre_post_processors
+            from lerobot.policies.factory import make_pre_post_processors
+            path = self._compatible(path, tmpdir)
             self.policy = ACTPolicy.from_pretrained(path)
             self.pre, self.post = make_pre_post_processors(
                 self.policy.config, path, preprocessor_overrides={"device_processor": {"device": str(device)}})
@@ -228,6 +230,31 @@ class Policy:
         self.state_dim = c.input_features["observation.state"].shape[0]
         self.action_dim = c.output_features["action"].shape[0]
         self.desc = f"chunk {c.chunk_size}, n_action_steps {c.n_action_steps}, state {self.state_dim}, action {self.action_dim}"
+
+    @staticmethod
+    def _compatible(path, tmpdir):
+        """Checkpoint of a newer lerobot: the same files (links) with a config.json without the fields this version does
+        not know. Only empty fields are dropped; one with a value could change the network, so it is an error."""
+        import dataclasses
+        from lerobot.policies.act.configuration_act import ACTConfig
+        with open(os.path.join(path, "config.json")) as f:
+            cfg = json.load(f)
+        if cfg.get("type") != "act":
+            raise ValueError(f"policy type {cfg.get('type')}: only act is supported")
+        unknown = set(cfg) - {f.name for f in dataclasses.fields(ACTConfig)} - {"type"}
+        used = [k for k in unknown if cfg[k] not in (None, False, [], {}, "")]
+        if used:
+            raise ValueError(f"policy saved by a newer lerobot, unknown settings: {used}")
+        cfg["pretrained_backbone_weights"] = None            # they are in the checkpoint: no download from the internet
+        d = tempfile.mkdtemp(prefix="policy_", dir=tmpdir)
+        for name in os.listdir(path):
+            if name != "config.json":
+                os.symlink(os.path.join(os.path.abspath(path), name), os.path.join(d, name))
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump({k: v for k, v in cfg.items() if k not in unknown}, f, indent=2)
+        if unknown:
+            log(f"policy config: ignored empty fields of a newer lerobot: {sorted(unknown)}")
+        return d
 
     def reset(self):
         self.policy.reset()
@@ -453,7 +480,7 @@ class Server:
         mean_d = self.diam_sum / self.frames_ok if self.frames_ok else 0.0
         vals = [target[0, 3], target[1, 3], target[2, 3], self.fz_filt]
         return ("ACTION " + ";".join(f"{x:.4f}" for x in vals) +
-                f";{(mean_d if done else d):.2f};{ms:.1f};{self.frames_ok};{int(done)}")
+                f";{(mean_d if done else d):.2f};{ms:.1f};{self.frames_ok};{int(done)};{d:.2f}")   # last: diameter of this frame
 
     # ---------------------------------------------------------------- preview + JPEG
     def _preview(self):

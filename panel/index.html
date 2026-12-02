@@ -9,10 +9,11 @@
           --ok:#3fb950; --warn:#d29922; --bad:#f85149; --acc:#4c8dff; --btn:#262d37;
           --mono: ui-monospace, 'SF Mono', 'JetBrains Mono', monospace; }
   * { box-sizing:border-box; }
-  /* one screen, no page scrolling: header / three columns / command bar */
+  [hidden] { display:none !important; }      /* also for elements with their own display */
+  /* one screen, no page scrolling: header / three columns */
   html, body { height:100%; }
   body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif;
-         display:grid; grid-template-rows:auto minmax(0,1fr) auto; overflow:hidden; }
+         display:grid; grid-template-rows:auto minmax(0,1fr); overflow:hidden; }
 
   /* ---- header */
   header { display:flex; align-items:center; gap:8px; padding:7px 14px; border-bottom:1px solid var(--line);
@@ -65,7 +66,7 @@
   /* ---- state */
   #state-big { font:700 26px/1.1 var(--mono); letter-spacing:1px; }
   #state-big.RUNNING, #state-big.RECORDING { color:var(--ok); }
-  #state-big.PAUSED, #state-big.HAND_GUIDANCE, #state-big.STARTING { color:var(--warn); }
+  #state-big.PAUSED, #state-big.HAND_GUIDANCE, #state-big.STARTING, #state-big.MANUAL { color:var(--warn); }
   #state-big.RECOVERY, #state-big.OFFLINE { color:var(--bad); } #state-big.IDLE { color:var(--dim); } #state-big.READY { color:var(--acc); }
   #state-sub { color:var(--dim); margin-top:3px; font-size:13px; }
 
@@ -137,24 +138,77 @@
   #log .warn { color:var(--warn); } #log .bad { color:var(--bad); }
   #log .t { color:#5b6573; margin-right:8px; }
 
-  /* ---- bottom bar */
-  #bar { display:flex; gap:8px; align-items:center; padding:8px 14px; background:var(--bg);
-         border-top:1px solid var(--line); z-index:6; min-width:0; }
-  #bar button { font-weight:600; padding:9px 14px; display:flex; align-items:center; gap:8px; white-space:nowrap; }
-  #msg { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* ---- kinova: manual control */
+  .tabs { display:grid; grid-template-columns:1fr 1.15fr .65fr; gap:6px; }
+  /* half and half with the log; with joints or points open the card takes the height it needs */
+  #c-kin.open { flex:1 0 auto; } #c-kin.open #k-body { flex:1 0 auto; } #c-log { min-height:70px; }
+  #c-dev { flex:0 1 auto; }                  /* small screens: the devices scroll, the joints stay visible */
+  #k-plist { max-height:112px; overflow:auto; }
+  #k-jlist { display:grid; grid-template-columns:1fr 1fr; column-gap:12px; } #k-jlist[hidden] { display:none; }
+  .tabs button { padding:7px 2px; font-size:12px; font-weight:600; white-space:nowrap; }
+  .tabs button.on { border-color:var(--warn); color:var(--warn); background:rgba(210,153,34,.1); }
+  #k-body { flex:1 1 0; min-height:0; overflow:auto; margin-top:6px; }
+  #k-body .row { margin:4px 0 6px; }
+  #k-body select { padding:3px 5px; font-size:12px; }
+  .jrow { display:grid; grid-template-columns:18px 1fr 28px 28px; gap:4px; align-items:center; margin:3px 0; font-size:13px; }
+  .jrow .num { text-align:right; padding-right:3px; font-size:12px; }
+  .jrow button { padding:2px 0; font-weight:700; }
+  .prow { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:6px; align-items:center; margin:3px 0; font-size:13px; }
+  .prow span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .prow button { padding:2px 9px; font-size:12px; }
+
+  /* ---- recordings: over the cards, never over the header (STOP) */
+  main { position:relative; }
+  #rec { position:absolute; inset:10px; z-index:4; background:var(--card); border:1px solid var(--acc); border-radius:12px;
+         padding:10px 12px; display:grid; grid-template-columns:280px minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); gap:8px 14px; }
+  #rec[hidden] { display:none; }
+  #rec h2 { grid-column:1 / 3; font-size:13px; margin:0; display:flex; align-items:center; gap:10px; }
+  #rec-list { overflow:auto; }
+  #rec-list button { display:block; width:100%; text-align:left; margin-bottom:6px; padding:6px 9px; overflow:hidden; text-overflow:ellipsis; }
+  #rec-view { display:flex; flex-direction:column; gap:8px; min-height:0; }
+  #rec-view[hidden] { display:none; }
+  #rec-imgw { flex:1 1 0; min-height:120px; background:#000; border-radius:8px; display:flex; align-items:center; justify-content:center; overflow:hidden; }
+  #rec-img { width:100%; height:100%; object-fit:contain; }
+  #rec-chart { width:100%; height:110px; flex:none; cursor:crosshair; }
+  #rec-ctl { display:flex; gap:10px; align-items:center; } #rec-ctl input { flex:1; padding:0; }
+  #rec a { color:var(--acc); text-decoration:none; border:1px solid var(--line); border-radius:8px; padding:4px 10px; font-size:12px; background:var(--btn); }
+  #rec a:hover { border-color:var(--acc); }
+
+  /* ---- results: aorta found. Over the cards, never over the header (STOP) */
+  #found { position:absolute; inset:0; z-index:5; background:rgba(10,12,15,.72); display:flex; align-items:center; justify-content:center; padding:14px; }
+  #found .box { background:var(--card); border:1px solid var(--ok); border-radius:14px; box-shadow:0 10px 50px rgba(0,0,0,.6); padding:16px 20px;
+                width:min(980px,100%); max-height:100%; overflow:auto; display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.05fr); gap:12px 22px; }
+  #found h2 { grid-column:1 / 3; margin:0; font-size:20px; color:var(--ok); display:flex; align-items:baseline; gap:12px; }
+  #found h2 .dim { font-weight:400; }
+  #f-img { width:100%; aspect-ratio:1; object-fit:contain; background:#000; border-radius:10px; display:block; }
+  #f-diam { font:700 54px/1 var(--mono); } #f-diam small { font-size:22px; color:var(--dim); font-weight:400; }
+  #found table { width:100%; border-collapse:collapse; margin-top:12px; font-size:13px; }
+  #found td { padding:5px 0; border-top:1px solid var(--line); } #found td:first-child { color:var(--dim); width:42%; } #found td:last-child { overflow-wrap:anywhere; }
+  #f-chart { width:100%; height:90px; display:block; margin-top:10px; }
+  #f-warn { color:var(--warn); font-weight:600; margin-top:8px; }
+  #found .foot { grid-column:1 / 3; display:flex; gap:10px; align-items:center; } #found .foot .dim { flex:1; }
+  #found .foot button { font-weight:600; padding:9px 26px; }
+
+  /* ---- commands of the chosen mode: always visible at the bottom of the Mode card */
+  #c-mode .opt { margin:4px 0; grid-template-columns:78px minmax(0,1fr); } #c-mode .seg button { padding:4px 8px; font-size:13px; }
+  #c-mode { display:flex; flex-direction:column; padding-bottom:0; } #c-mode > * { flex:none; }
+  #bar { display:flex; flex-wrap:wrap; gap:6px; margin-top:auto; position:sticky; bottom:0; padding:8px 0 9px;
+         background:var(--card); border-top:1px solid var(--line); z-index:2; }
+  #bar button { flex:1 1 26%; font-weight:600; padding:7px 4px; display:flex; align-items:center; justify-content:center; gap:5px; white-space:nowrap; font-size:12px; }
+  #bar #b-hand, #bar #b-start { flex-basis:40%; font-size:13px; }
   #bar button kbd { font:11px var(--mono); color:var(--dim); border:1px solid var(--line); border-radius:4px; padding:0 4px; }
   #bar .go { border-color:var(--ok); color:var(--ok); background:rgba(63,185,80,.07); }
   #bar .go:hover:not(:disabled) { background:var(--ok); color:var(--bg); }
-  #bar .danger { border-color:var(--bad); color:var(--bad); background:rgba(248,81,73,.06); margin-left:auto; }
+  #bar .danger { flex-basis:100%; border-color:var(--bad); color:var(--bad); background:rgba(248,81,73,.06); }
   #bar .danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
-  #bar [hidden] { display:none; }
-  #msg { color:var(--warn); font-size:13px; }
+  #msg { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); max-width:80vw; z-index:9; background:#2a2213; color:var(--warn);
+         border:1px solid var(--warn); border-radius:9px; padding:8px 16px; font-weight:600; pointer-events:none; }
+  #msg:empty { display:none; }
   /* small screens: back to one scrolling column */
   @media (max-width:1100px), (max-height:620px) {
     body { display:block; overflow:auto; }
     main { grid-template-columns:1fr; }
-    .card.grow { flex:none; } .screen { flex:none; aspect-ratio:16/9; } #log { height:200px; flex:none; }
-    #bar { position:sticky; bottom:0; flex-wrap:wrap; }
+    .card.grow { flex:none; } .screen { flex:none; aspect-ratio:16/9; } #log { height:200px; flex:none; } #k-body { flex:none; }
   }
 </style>
 </head>
@@ -196,7 +250,7 @@
         <div class="fval main"><div class="k">Fz [N]</div><div class="v" id="fz">–</div></div>
         <div class="fval"><div class="k">Fx [N]</div><div class="v" id="fx">–</div></div>
         <div class="fval"><div class="k">Fy [N]</div><div class="v" id="fy">–</div></div>
-        <div class="fval"><div class="k">target</div><input id="fz-target" type="number" min="0" step="0.5"></div>
+        <div class="fval"><div class="k" title="Push on the body: the sensor reads it as a negative Fz">push</div><input id="fz-target" type="number" min="0" step="0.5"></div>
       </div></div>
     </div>
   </div>
@@ -209,7 +263,7 @@
     </div>
 
     <div class="card grow scroll" id="c-mode">
-      <h2>Mode <span class="right"><button class="toggle" id="rescan" title="Read the checkpoints again from disk">↻ checkpoints</button></span></h2>
+      <h2>Mode <span class="right"><button class="toggle" id="f-open" title="Last aorta found" hidden>🎯 Result</button> <button class="toggle" id="rec-open" title="Recorded episodes">📁 Recordings</button> <button class="toggle" id="rescan" title="Read the checkpoints again from disk">↻ checkpoints</button></span></h2>
       <div class="row" id="apps"></div>
 
       <div id="opts-register" hidden>
@@ -234,6 +288,14 @@
       </div>
 
       <div class="dim" id="app-needs"></div>
+      <div id="bar">
+        <button id="b-hand" data-act="hand_guidance">✋ HAND GUIDANCE <kbd>H</kbd></button>
+        <button class="go" id="b-start" data-act="start">▶ START <kbd>S</kbd></button>
+        <button id="b-pause" data-act="pause">⏸ PAUSE <kbd>P</kbd></button>
+        <button id="b-save" data-act="save">💾 SAVE EPISODE</button>
+        <button id="b-quit" data-act="quit">⏏ CLOSE</button>
+        <button class="danger" data-act="stop">⏹ STOP <kbd>␣</kbd></button>
+      </div>
     </div>
 
     <div class="card">
@@ -250,19 +312,63 @@
     </div>
 
     <div class="card grow" id="c-log"><h2>Log</h2><div id="log"></div></div>
+
+    <div class="card grow" id="c-kin">
+      <h2>Kinova <span class="right" style="display:flex;gap:6px;align-items:center">
+        <button class="toggle" id="k-clear" hidden>Clear fault</button>
+        <button class="toggle" id="k-exit" title="Back to IDLE">✕ exit</button>
+        <span class="pill" id="p-kin">off</span></span></h2>
+      <div class="tabs">
+        <button id="k-joints" title="Move one joint at a time">Manual control</button>
+        <button id="k-hand" title="Arm free with the button on the wrist">✋ Hand guidance</button>
+        <button id="k-points" title="Save the current pose, go back to a saved one">Points</button>
+      </div>
+      <div id="k-body">
+        <div class="row" id="k-opts" hidden>
+          <span id="k-step-w" class="dim">step <select id="k-step"></select></span>
+          <span class="dim">speed <select id="k-speed"></select></span>
+        </div>
+        <div id="k-jlist" hidden></div>
+        <div id="k-plist-w" hidden>
+          <div class="row"><input id="k-name" placeholder="point name" maxlength="30" style="flex:1;min-width:0;padding:3px 7px">
+            <button id="k-save" class="toggle">Save point</button></div>
+          <div id="k-plist"></div>
+        </div>
+        <div class="dim" id="k-note"></div>
+      </div>
+    </div>
   </div>
+
+  <div id="rec" hidden>
+    <h2>Recordings <span class="dim num" id="rec-folder"></span><button class="toggle" id="rec-close" style="margin-left:auto" title="Esc">✕ Close</button></h2>
+    <div id="rec-list"></div>
+    <div id="rec-view" hidden>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b id="rec-name"></b><span style="margin-left:auto"></span>
+        <a id="rec-dir" target="_blank">📂 Open folder</a><a id="rec-csv" download>CSV</a><a id="rec-zip">Download .zip</a></div>
+      <div id="rec-imgw"><img id="rec-img" alt="no image"></div>
+      <div id="rec-ctl"><button id="rec-play" class="toggle">▶ Play</button><input type="range" id="rec-pos" min="0" value="0"></div>
+      <div class="num dim" id="rec-vals"></div>
+      <canvas id="rec-chart"></canvas>
+    </div>
+    <div class="dim" id="rec-none">Choose a recording.</div>
+  </div>
+
+  <div id="found" hidden><div class="box">
+    <h2>✓ Aorta found <span class="dim" id="f-date"></span></h2>
+    <div><img id="f-img" alt="no image"></div>
+    <div>
+      <div class="dim">mean diameter</div>
+      <div id="f-diam"></div>
+      <div id="f-warn"></div>
+      <table id="f-table"></table>
+      <canvas id="f-chart"></canvas>
+    </div>
+    <div class="foot"><span class="dim">Automatic measurement for research, not a diagnosis. The scale is right only with the ultrasound zoom used for the calibration.</span>
+      <button id="f-close">Close</button></div>
+  </div></div>
 </main>
 
-<div id="bar">
-  <button id="b-hand" data-act="hand_guidance">✋ HAND GUIDANCE <kbd>H</kbd></button>
-  <button class="go" id="b-start" data-act="start">▶ START <kbd>S</kbd></button>
-  <button id="b-pause" data-act="pause">⏸ PAUSE <kbd>P</kbd></button>
-  <button id="b-save" data-act="save">💾 SAVE EPISODE</button>
-  <button id="b-tare" data-act="tare">↺ TARE F/T <kbd>T</kbd></button>
-  <button id="b-quit" data-act="quit">⏏ CLOSE</button>
-  <span id="msg"></span>
-  <button class="danger" data-act="stop">⏹ STOP <kbd>␣</kbd></button>
-</div>
+<div id="msg"></div>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -301,7 +407,7 @@ async function poll(once = false) {
 
 // --------------------------------------------------------------- render
 const PHASE_TEXT = { OFFLINE:'OFFLINE', IDLE:'IDLE', READY:'READY', HAND_GUIDANCE:'HAND GUIDANCE', STARTING:'STARTING',
-                     RUNNING:'RUNNING', RECORDING:'RECORDING', PAUSED:'PAUSED', RECOVERY:'RECOVERY' };
+                     RUNNING:'RUNNING', RECORDING:'RECORDING', PAUSED:'PAUSED', RECOVERY:'RECOVERY', MANUAL:'MANUAL' };
 const DEV_TEXT = { off:'off', starting:'starting', on:'on', stopping:'stopping', error:'error' };
 const DEV_PILL = { off:'', starting:'warn', on:'ok', stopping:'warn', error:'bad' };
 
@@ -331,7 +437,7 @@ function render() {
   $('hud-time').hidden = S.run_time == null;
   const mlRun = S.app === 'FORCE' && S.apps.FORCE.controllers[S.controller].client === 'ml';
   $('hud-fz').textContent = S.force.wrench
-    ? `Fz ${S.force.wrench[2].toFixed(1)}` + (mlRun ? ' N' : ` / ${S.fz_target.toFixed(1)} N`) : 'Fz –';
+    ? `Fz ${S.force.wrench[2].toFixed(1)}` + (mlRun ? ' N' : ` / ${(-S.fz_target).toFixed(1)} N`) : 'Fz –';
   const L = S.ml.last;
   $('hud-ml').hidden = !L;
   if (L) $('hud-ml').textContent = `⌀ ${L.diameter.toFixed(1)} mm · ${L.frames_ok}/${S.ml.need} · ML ${L.ms.toFixed(0)} ms`
@@ -341,8 +447,45 @@ function render() {
   renderMode();
   renderBar();
   renderRobot();
+  renderKinova();
   renderForce();
   renderLog();
+  renderFound();
+}
+
+let foundSeen;                   // id of the last result shown; a page opened later does not pop up old ones
+function renderFound() {
+  const F = S.found, id = F ? F.id : 0;
+  $('f-open').hidden = !F;
+  if (foundSeen === undefined) foundSeen = id;
+  if (id && id !== foundSeen) { foundSeen = id; showFound(); }
+}
+function showFound() {
+  const F = S.found; if (!F) return;
+  if (document.fullscreenElement) document.exitFullscreen();
+  const mm = v => (v * 1000 >= 0 ? '+' : '') + (v * 1000).toFixed(0);
+  $('f-date').textContent = F.date;
+  $('f-img').style.visibility = F.image ? '' : 'hidden';
+  if (F.image) $('f-img').src = '/api/found.jpg?' + F.id;
+  $('f-diam').innerHTML = `${F.diameter.toFixed(1)} <small>mm</small>`;
+  $('f-warn').textContent = F.live ? '' : `Not a live measurement: image source ${F.source}`;
+  $('f-table').innerHTML = [
+    ['diameter range', `${F.dmin.toFixed(1)} – ${F.dmax.toFixed(1)} mm on ${F.frames} images`],
+    ['time', `${F.seconds.toFixed(1)} s (${F.steps} steps)`],
+    ['push on the body', `${F.push.toFixed(1)} N while measuring · max ${F.push_max.toFixed(1)} N`],
+    ['probe position', `x ${F.tip[0].toFixed(3)}  y ${F.tip[1].toFixed(3)}  z ${F.tip[2].toFixed(3)} m`],
+    ['moved from START', `x ${mm(F.moved[0])}  y ${mm(F.moved[1])}  z ${mm(F.moved[2])} mm`],
+    ['subject', F.subject], ['segmentation', F.seg], ['policy', F.policy],
+  ].map(([k, v]) => `<tr><td>${k}</td><td>${esc(v)}</td></tr>`).join('');
+  $('found').hidden = false;
+  const c = $('f-chart'), dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight, g = c.getContext('2d');
+  c.width = W * dpr; c.height = H * dpr; g.scale(dpr, dpr);
+  const T = F.t[F.t.length - 1] || 1, hi = Math.max(F.limit * 1.5, ...F.d) * 1.1, x = t => 30 + t / T * (W - 38), y = v => H - 16 - v / hi * (H - 24);
+  g.font = '10px ui-monospace, monospace'; g.fillStyle = '#8b95a3'; g.strokeStyle = '#2c333d';
+  g.beginPath(); g.moveTo(30, y(0)); g.lineTo(W - 8, y(0)); g.stroke();
+  g.setLineDash([4, 4]); g.strokeStyle = 'rgba(63,185,80,.6)'; g.beginPath(); g.moveTo(30, y(F.limit)); g.lineTo(W - 8, y(F.limit)); g.stroke(); g.setLineDash([]);
+  g.fillText(F.limit.toFixed(0), 6, y(F.limit) + 3); g.fillText('mm', 6, 10); g.fillText('0', 14, y(0) + 3); g.fillText(T.toFixed(0) + ' s', W - 28, H - 3);
+  F.d.forEach((v, i) => { g.fillStyle = v > F.limit ? '#3fb950' : '#6b7481'; g.fillRect(x(F.t[i]) - 1.5, y(v) - 1.5, 3, 3); });
 }
 
 function renderDevices() {
@@ -364,7 +507,7 @@ function renderDevices() {
 }
 
 function renderMode() {
-  const busy = !['OFFLINE', 'IDLE', 'READY'].includes(S.phase);
+  const busy = !['OFFLINE', 'IDLE', 'READY', 'MANUAL'].includes(S.phase);
   const locked = busy && S.phase !== 'HAND_GUIDANCE';      // options can change until START
   setHTML('apps', Object.entries(S.apps).map(([k, a]) =>
     `<button data-app="${k}" class="${S.app===k ? 'sel' : ''}" ${busy ? 'disabled' : ''}>${esc(a.label)}</button>`).join(''));
@@ -424,23 +567,21 @@ function netsHTML(ids, locked) {
     const n = S.networks[nid];
     const opts = n.choices.map(c => `<option value="${esc(c.path)}" ${c.path===n.selected ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
     return `<div class="opt"><span class="k">${esc(n.label)}</span>
-      <select data-net="${nid}" ${locked ? 'disabled' : ''}>${opts || '<option>no checkpoint</option>'}</select>
-      <div class="src" title="${esc(n.selected || '')}">${n.source === 'examples' ? 'example · ' : ''}${esc(n.selected || '')}</div></div>`;
+      <select data-net="${nid}" title="${esc(n.selected || '')}" ${locked ? 'disabled' : ''}>${opts || '<option>no checkpoint</option>'}</select></div>`;
   }).join('');
 }
 
 function renderBar() {
   const ph = S.phase, reg = S.cpp_state === 'REGISTER_EPISODE' || (S.app === 'REGISTER' && ph === 'READY');
   const ctrlReady = S.app !== 'FORCE' || S.apps.FORCE.controllers[S.controller].ready;
-  $('b-hand').disabled = ph !== 'READY';
+  $('b-hand').disabled = !(ph === 'READY' || (ph === 'MANUAL' && S.app));
   $('b-start').disabled = ph !== 'HAND_GUIDANCE' || !ctrlReady;
   $('b-start').innerHTML = (reg ? '⏺ RECORD' : '▶ START') + ' <kbd>S</kbd>';
-  $('b-pause').hidden = reg; $('b-tare').hidden = reg && !S.force.live;
+  $('b-pause').hidden = reg;
   $('b-save').hidden = !reg;
   $('b-save').disabled = ph !== 'RECORDING';
   $('b-pause').disabled = !(ph === 'RUNNING' || ph === 'PAUSED');
   $('b-pause').innerHTML = (ph === 'PAUSED' ? '▶ RESUME' : '⏸ PAUSE') + ' <kbd>P</kbd>';
-  $('b-tare').disabled = !(ph === 'RUNNING' || ph === 'PAUSED' || S.force.live);
   $('b-quit').disabled = !S.app || ph === 'OFFLINE';
 }
 
@@ -463,6 +604,122 @@ function renderRobot() {
   }).join('');
 }
 
+let kTab = null;                 // 'joints' | 'points' | null: what the Kinova card shows
+function renderKinova() {
+  const M = S.manual, J = M.joints, man = S.phase === 'MANUAL', can = ['IDLE', 'READY', 'MANUAL'].includes(S.phase);
+  const hand = !!(J && J.hand), moving = !!(J && J.moving), fault = !!(J && J.fault);
+  const free = man && !!J && !hand && !moving && !fault;      // a move can start
+  const p = $('p-kin');
+  p.className = 'pill ' + (fault ? 'bad' : hand || moving ? 'warn' : man ? 'ok' : '');
+  p.textContent = S.phase === 'OFFLINE' ? 'off' : !can ? 'in use' : !man ? 'not active' : !J ? 'no data'
+                : fault ? 'fault' : hand ? 'hand guidance' : moving ? 'moving' : 'holding';
+  $('k-clear').hidden = !fault; $('k-exit').hidden = !man;
+  $('k-joints').disabled = $('k-hand').disabled = !can;
+  $('k-joints').classList.toggle('sel', kTab === 'joints');
+  $('k-points').classList.toggle('sel', kTab === 'points');
+  $('k-hand').classList.toggle('on', hand);
+  $('k-hand').textContent = hand ? '✋ Guidance ON' : '✋ Hand guidance';
+
+  $('c-kin').classList.toggle('open', !!kTab);
+  $('k-opts').hidden = !kTab; $('k-step-w').hidden = kTab !== 'joints';
+  $('k-jlist').hidden = kTab !== 'joints'; $('k-plist-w').hidden = kTab !== 'points';
+  if (!$('k-step').options.length) { $('k-step').innerHTML = M.steps.map(s => `<option value="${s}">${s}°</option>`).join(''); $('k-step').value = 5; }
+  if (!$('k-speed').options.length) $('k-speed').innerHTML = M.speeds.map(s => `<option value="${s}">${s} °/s</option>`).join('');
+  setValue('k-speed', M.speed);
+
+  if (!$('k-jlist').childElementCount)                        // built once: a click is never lost to a redraw
+    $('k-jlist').innerHTML = [1,2,3,4,5,6,7].map(i => `<div class="jrow"><b>J${i}</b><span class="num" id="k-q${i}">–</span>
+      <button data-jog="${i}" data-s="-1">−</button><button data-jog="${i}" data-s="1">+</button></div>`).join('');
+  for (let i = 1; i <= 7; i++) $('k-q' + i).textContent = J ? J.q[i-1].toFixed(1) + '°' : '–';
+  document.querySelectorAll('[data-jog]').forEach(b => b.disabled = !free);
+
+  $('k-save').disabled = !man || !J || moving;
+  setHTML('k-plist', M.points.map((q, i) => `<div class="prow"><span title="${q.q.map(x => x.toFixed(1)).join('  ')}">${esc(q.name)}</span>
+    <button data-go="${i}" ${free ? '' : 'disabled'}>Go</button><button data-pdel="${i}" title="Delete">✕</button></div>`).join('')
+    || '<div class="dim">No points yet.</div>');
+
+  $('k-note').textContent = S.phase === 'OFFLINE' ? 'Start the Kinova in Devices.'
+    : !can ? 'Not while a run is active: STOP first.'
+    : kTab ? ''
+    : hand ? 'Hold the button on the wrist and move the arm. Save the pose in Points; press the button again to turn it off.'
+    : !man ? 'Manual control or Hand guidance takes the arm.'
+    : 'STOP or the space bar stops the arm.';
+}
+// ---------------------------------------------------------- recordings
+let R = null, recTimer = null;
+async function recOpen() {
+  $('rec').hidden = false;
+  try {
+    const j = await (await fetch('/api/recordings')).json();
+    $('rec-folder').textContent = j.folder;
+    $('rec-list').innerHTML = j.list.map(r => `<button data-rec="${esc(r.name)}" ${R && R.name === r.name ? 'class="sel"' : ''}>${esc(r.name)}<br>
+      <span class="dim">${r.date} · ${r.active ? 'in progress' : r.samples ? `${r.samples} samples · ${r.seconds.toFixed(0)} s` : 'empty'}${r.images !== r.samples && !r.active ? ` · ${r.images} images` : ''}</span></button>`).join('')
+      || '<div class="dim">No recordings yet.</div>';
+  } catch (e) { flash('recordings not readable'); }
+}
+function recClose() { recStop(); $('rec').hidden = true; }
+function recStop() { clearInterval(recTimer); recTimer = null; $('rec-play').textContent = '▶ Play'; }
+async function recLoad(name) {
+  recStop();
+  const r = await fetch('/api/recording?name=' + encodeURIComponent(name));
+  if (!r.ok) return flash('recording not found');
+  R = await r.json();
+  document.querySelectorAll('[data-rec]').forEach(b => b.classList.toggle('sel', b.dataset.rec === name));
+  const base = '/recordings/' + encodeURIComponent(name) + '/';
+  $('rec-view').hidden = false; $('rec-none').hidden = true;
+  $('rec-name').textContent = name; $('rec-name').title = R.path;
+  $('rec-dir').href = base; $('rec-csv').href = base + name + '.csv'; $('rec-zip').href = base + name + '.zip';
+  $('rec-pos').max = Math.max(0, Math.max(R.t.length, R.images.length) - 1);
+  recShow(0);
+}
+function recShow(i) {
+  $('rec-pos').value = i;
+  const has = R.images.includes(i);
+  $('rec-img').style.visibility = has ? '' : 'hidden';
+  if (has) $('rec-img').src = '/recordings/' + encodeURIComponent(R.name) + `/image/img_${i}.png`;
+  $('rec-vals').textContent = i < R.t.length
+    ? `sample ${i} / ${R.t.length - 1} · ${R.t[i].toFixed(1)} s · Fx ${R.fx[i].toFixed(2)}  Fy ${R.fy[i].toFixed(2)}  Fz ${R.fz[i].toFixed(2)} N · x ${R.x[i].toFixed(3)}  y ${R.y[i].toFixed(3)}  z ${R.z[i].toFixed(3)} m`
+    : R.images.length ? `image ${i} · no data in the CSV` : 'Empty recording';
+  recChart(i);
+}
+function recPlay() {
+  if (recTimer) return recStop();
+  const n = +$('rec-pos').max; if (!n) return;
+  if (+$('rec-pos').value >= n) recShow(0);
+  const i0 = +$('rec-pos').value, t0 = performance.now(), at = k => R.t[k] ?? k * 0.1;
+  $('rec-play').textContent = '⏸ Pause';
+  recTimer = setInterval(() => {                      // real speed: images are skipped on a slow link
+    let i = +$('rec-pos').value; const t = at(i0) + (performance.now() - t0) / 1000;
+    while (i < n && at(i + 1) <= t) i++;
+    if (i !== +$('rec-pos').value && ($('rec-img').complete || i === n)) recShow(i);
+    if (i >= n) recStop();
+  }, 50);
+}
+function recChart(i) {
+  const c = $('rec-chart'), dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight, n = R.t.length;
+  c.width = W * dpr; c.height = H * dpr;
+  const g = c.getContext('2d'); g.scale(dpr, dpr); if (n < 2) return;
+  let lo = 0, hi = 1; for (const k of ['fx', 'fy', 'fz']) for (const v of R[k]) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  const x = k => 34 + k / (n - 1) * (W - 42), y = v => 6 + (hi - v) / (hi - lo) * (H - 12);
+  g.font = '10px ui-monospace, monospace'; g.fillStyle = '#8b95a3'; g.strokeStyle = '#2c333d';
+  for (const v of [lo, 0, hi]) { g.beginPath(); g.moveTo(34, y(v)); g.lineTo(W - 8, y(v)); g.stroke(); }
+  g.fillText(hi.toFixed(1), 2, 12); g.fillText(lo.toFixed(1), 2, H - 4); g.fillText('N', 2, H / 2);
+  [['fx', '#6b7481'], ['fy', '#8a6bb0'], ['fz', '#4c8dff']].forEach(([k, col], j) => {
+    g.strokeStyle = col; g.lineWidth = k === 'fz' ? 2 : 1; g.beginPath(); R[k].forEach((v, m) => m ? g.lineTo(x(m), y(v)) : g.moveTo(x(m), y(v))); g.stroke();
+    g.fillStyle = col; g.fillText(k[0].toUpperCase() + k[1], W - 70 + j * 22, 14); });
+  g.strokeStyle = '#d29922'; g.lineWidth = 1; g.beginPath(); g.moveTo(x(i), 4); g.lineTo(x(i), H - 4); g.stroke();
+}
+$('rec-pos').addEventListener('input', () => { recStop(); recShow(+$('rec-pos').value); });
+$('rec-chart').addEventListener('click', e => { if (!R || R.t.length < 2) return; recStop();
+  const c = $('rec-chart'); recShow(Math.round(Math.min(1, Math.max(0, (e.offsetX - 34) / (c.clientWidth - 42))) * (R.t.length - 1))); });
+
+function goPoint(i) {
+  const p = S.manual.points[i], J = S.manual.joints; if (!p || !J) return;
+  const d = Math.max(...p.q.map((x, k) => { let e = x - J.q[k]; if (k % 2 === 0) e = ((e % 360) + 540) % 360 - 180; return Math.abs(e); }));
+  if (d > 30 && !confirm(`Go to "${p.name}"? The arm moves up to ${d.toFixed(0)}°, about ${Math.max(1, 1.5 * d / S.manual.speed).toFixed(0)} s.`)) return;
+  act('manual_go', { i, label: p.name });
+}
+
 function renderForce() {
   const w = S.force.wrench, live = S.force.live;
   if (live) {                                   // live view of the sensor: every sample (100 Hz)
@@ -472,7 +729,7 @@ function renderForce() {
     if (!live) forceBuf.push({ t:S.time, fx:w[0], fy:w[1], fz:w[2] });
     $('fx').textContent = w[0].toFixed(2); $('fy').textContent = w[1].toFixed(2); $('fz').textContent = w[2].toFixed(2);
     $('force-info').textContent = live
-      ? `live sensor · ${S.force.live_hz ? S.force.live_hz.toFixed(0) + ' Hz' : '…'} · raw, tare at start (TARE to redo)`
+      ? `live sensor · ${S.force.live_hz ? S.force.live_hz.toFixed(0) + ' Hz' : '…'} · raw, tare at start`
       : 'last ' + FORCE_WINDOW + ' s' + (S.loop.hz ? ` · loop ${S.loop.hz.toFixed(1)} Hz` : '');
   } else {
     ['fx','fy','fz'].forEach(k => $(k).textContent = '–');
@@ -514,13 +771,13 @@ function drawForce() {
   if (c.width !== W * dpr) { c.width = W * dpr; c.height = H * dpr; }
   const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
   const L = 34, Rm = 8, T = 8, B = 20, pw = W - L - Rm, ph = H - T - B;
-  const target = S ? S.fz_target : 5;
-  const ymin = -2, ymax = Math.max(target * 2, 6, ...forceBuf.map(p => p.fz + 1));
+  const target = S ? -S.fz_target : -5;              // a push is a negative Fz
+  const ymin = Math.min(target * 2, -6, ...forceBuf.map(p => p.fz - 1)), ymax = Math.max(2, ...forceBuf.map(p => p.fz + 1));
   const y = v => T + ph - (v - ymin) / (ymax - ymin) * ph;
   const now = S ? S.time : 0, x = t => L + pw - (now - t) / FORCE_WINDOW * pw;
 
   g.font = '10px ui-monospace, monospace'; g.fillStyle = '#8b95a3'; g.strokeStyle = '#2c333d'; g.lineWidth = 1;
-  const step = ymax > 12 ? 5 : 2;
+  const step = ymax - ymin > 14 ? 5 : 2;
   for (let v = Math.ceil(ymin / step) * step; v <= ymax; v += step) {
     g.beginPath(); g.moveTo(L, y(v) + .5); g.lineTo(L + pw, y(v) + .5); g.stroke();
     g.fillText(v, 4, y(v) + 3);
@@ -543,17 +800,38 @@ function drawForce() {
 const echo = $('echo'), eg = echo.getContext('2d');
 const EW = 320, EH = 180, ebuf = document.createElement('canvas'); ebuf.width = EW; ebuf.height = EH;
 const ebg = ebuf.getContext('2d'), eimg = ebg.createImageData(EW, EH);
-const mlImg = new Image(); let mlBusy = false, mlLast = 0;
-mlImg.onload = () => { mlBusy = false; mlLast = performance.now(); };
-mlImg.onerror = () => { mlBusy = false; };
+let mlImg = null, mlLast = 0, echoCtl = null;      // mlImg: newest image decoded
+async function echoStream() {                       // one connection, images pushed by the panel (see _echo_stream)
+  for (;;) {
+    echoCtl = new AbortController();
+    try {
+      const r = await fetch('/api/echo.stream' + (overlays.mask ? '' : '?raw=1'), { signal: echoCtl.signal });
+      if (!r.ok) throw 0;
+      const rd = r.body.getReader(); let buf = new Uint8Array(0);
+      for (;;) {
+        const { done, value } = await rd.read(); if (done) break;
+        const b = new Uint8Array(buf.length + value.length); b.set(buf); b.set(value, buf.length); buf = b;
+        let img = null;                               // several images arrived together: only the newest is shown
+        while (buf.length >= 4) {
+          const n = new DataView(buf.buffer, buf.byteOffset).getUint32(0);
+          if (buf.length < 4 + n) break;
+          if (n) img = buf.slice(4, 4 + n);
+          buf = buf.subarray(4 + n);
+        }
+        if (img) try { const im = await createImageBitmap(new Blob([img])); if (mlImg) mlImg.close(); mlImg = im; mlLast = performance.now(); } catch (e) {}
+      }
+    } catch (e) {}
+    await new Promise(f => setTimeout(f, 500));
+  }
+}
 function drawEcho() {
-  if (S && S.echo.source === 'ml') return drawMlEcho();
+  if (S && (S.echo.source === 'ml' || S.echo.source === 'raw')) return drawMlEcho();
   const on = S && S.echo.online && S.echo.source === 'mock';
   const off = $('echo-off');
   if (!on) {
     off.style.display = 'flex';
     off.textContent = !S || !S.echo.online ? 'Ultrasound off'
-                    : (S.ml.connected ? 'Image shown during HAND GUIDANCE (force control) and while recording episodes' : 'Start ML (GPU) to see the segmented ultrasound image');
+                    : ((S.devices.find(d => d.id === 'docker') || {}).state === 'on' ? 'Waiting for the ultrasound image...' : 'Start Docker to see the ultrasound image');
     eg.clearRect(0, 0, echo.width, echo.height);
     return setTimeout(() => requestAnimationFrame(drawEcho), 300);
   }
@@ -600,12 +878,11 @@ function drawEcho() {
 
 function drawMlEcho() {          // image segmented by the ML server (ROI 256x256, mask and circle drawn there)
   const off = $('echo-off');
-  if (!mlBusy) { mlBusy = true; mlImg.src = '/api/echo.jpg?' + (overlays.mask ? '' : 'raw=1&') + 't=' + Date.now(); }
-  if (mlImg.naturalWidth && performance.now() - mlLast < 3000) {
+  if (mlImg && performance.now() - mlLast < 3000) {
     off.style.display = 'none';
     eg.fillStyle = '#000'; eg.fillRect(0, 0, echo.width, echo.height);
-    const s = Math.min(echo.width / mlImg.naturalWidth, echo.height / mlImg.naturalHeight);
-    const w = mlImg.naturalWidth * s, h = mlImg.naturalHeight * s, x0 = (echo.width - w) / 2, y0 = (echo.height - h) / 2;
+    const s = Math.min(echo.width / mlImg.width, echo.height / mlImg.height);
+    const w = mlImg.width * s, h = mlImg.height * s, x0 = (echo.width - w) / 2, y0 = (echo.height - h) / 2;
     eg.drawImage(mlImg, x0, y0, w, h);
     if (overlays.grid) {
       eg.strokeStyle = 'rgba(255,255,255,.15)'; eg.lineWidth = 1;
@@ -620,7 +897,7 @@ function drawMlEcho() {          // image segmented by the ML server (ROI 256x25
                     : S.ml.state === 'watching' ? 'Live segmentation: the first frames appear when RECORD starts'
                     : 'Waiting for the ultrasound image...';
   }
-  setTimeout(() => requestAnimationFrame(drawEcho), 80);
+  requestAnimationFrame(drawEcho);
 }
 
 // --------------------------------------------------------------- events
@@ -632,28 +909,48 @@ document.addEventListener('click', e => {
   if (b.id === 'rescan') return act('rescan');
   if (b.id === 'new-name') { const d = new Date(), p = n => String(n).padStart(2, '0');
     return act('options', { dataset: `episode_${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}` }); }
+  if (b.id === 'f-open') return showFound();
+  if (b.id === 'f-close') { $('found').hidden = true; return; }
+  if (b.id === 'rec-open') return recOpen();
+  if (b.id === 'rec-close') return recClose();
+  if (b.id === 'rec-play') return recPlay();
+  if (b.dataset.rec) return recLoad(b.dataset.rec);
+  if (b.id === 'k-joints') { kTab = kTab === 'joints' ? null : 'joints'; return kTab && S.phase !== 'MANUAL' ? act('manual_enter') : renderKinova(); }
+  if (b.id === 'k-points') { kTab = kTab === 'points' ? null : 'points'; return renderKinova(); }
+  if (b.id === 'k-hand') { const J = S.manual.joints; return act('manual_hand', { on: !(J && J.hand) }); }
+  if (b.id === 'k-exit') return act('manual_exit');
+  if (b.id === 'k-clear') return act('manual_clear');
+  if (b.id === 'k-save') return act('manual_point_save', { label: $('k-name').value }).then(j => { if (j && j.ok) $('k-name').value = ''; });
+  if (b.dataset.jog) return act('manual_jog', { joint: +b.dataset.jog, deg: b.dataset.s * $('k-step').value });
+  if (b.dataset.go) return goPoint(+b.dataset.go);
+  if (b.dataset.pdel) { const i = +b.dataset.pdel, label = S.manual.points[i].name;
+    return confirm(`Delete the point "${label}"?`) && act('manual_point_del', { i, label }); }
   if (b.dataset.act) return act(b.dataset.act);
   if (b.dataset.op === 'device_action') return act('device_action', { device: b.dataset.dev, action: b.dataset.label });
   if (b.dataset.op) return act(b.dataset.op, { device: b.dataset.dev });
   if (b.dataset.app) return act('select_app', { app: b.dataset.app });
   if (b.dataset.phantom) return act('options', { phantom: b.dataset.phantom === '1' });
   if (b.dataset.ctrl) return act('options', { controller: b.dataset.ctrl });
-  if (b.dataset.ov) { overlays[b.dataset.ov] = !overlays[b.dataset.ov]; b.classList.toggle('on'); return; }
+  if (b.dataset.ov) { overlays[b.dataset.ov] = !overlays[b.dataset.ov]; b.classList.toggle('on'); if (b.dataset.ov === 'mask' && echoCtl) echoCtl.abort(); return; }
 });
 document.addEventListener('change', e => {
   const t = e.target;
+  if (t.tagName === 'SELECT') t.blur();        // the space bar must be STOP again
   if (t.dataset.net) act('options', { network: t.dataset.net, path: t.value });
   if (t.id === 'dataset') act('options', { dataset: t.value });
+  if (t.id === 'k-speed') act('manual_speed', { speed: +t.value });
   if (t.id === 'samples') act('options', { samples: t.value });
   if (t.id === 'fz-target') act('options', { fz: t.value });
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.matches('input')) { e.target.blur(); return; }
-  if (e.target.matches('input, select, textarea') || e.metaKey || e.ctrlKey) return;
+  if (e.key === 'Escape' && !$('found').hidden) { $('found').hidden = true; return; }
+  if (e.key === 'Escape' && !$('rec').hidden) return recClose();
+  if (e.target.matches('input:not([type=range]), select, textarea') || e.metaKey || e.ctrlKey) return;
   const k = e.key.toLowerCase();
   if (k === ' ') { e.preventDefault(); return act('stop'); }
   if (k === 'f') return toggleFullscreen();
-  const map = { s:'b-start', p:'b-pause', h:'b-hand', t:'b-tare' };
+  const map = { s:'b-start', p:'b-pause', h:'b-hand' };
   if (map[k] && !$(map[k]).disabled && !$(map[k]).hidden) act($(map[k]).dataset.act);
 });
 function toggleFullscreen() {
@@ -661,8 +958,10 @@ function toggleFullscreen() {
 }
 $('screen').addEventListener('dblclick', toggleFullscreen);
 window.addEventListener('resize', drawForce);
+new ResizeObserver(() => $('log').scrollTop = $('log').scrollHeight).observe($('log'));
 
 poll();
+echoStream();
 requestAnimationFrame(drawEcho);
 </script>
 </body>
