@@ -31,6 +31,8 @@
 #include <RobotState.hpp>
 
 #include <math.h>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <mutex>
@@ -137,6 +139,14 @@ namespace KinovaLiralab
             void WaitUntilReachedPosition(const KDL::Frame& finalPosition, double treshold = 0.01, int msPollingTime = 100);
             void StartHandGuidance();
             void StopApp();
+            // Manual control (state MANUAL): the robot stays in its own position control (single level servoing),
+            // no realtime thread. Joint angles in degrees, joints 2, 4, 6 in [-180, 180].
+            void StartManual();
+            bool ReadManual(std::array<double, 7>& q, std::array<double, 7>& qVel);   // also updates GetRobotState(); returns true if in fault
+            void MoveJoints(const std::array<double, 7>& q, double seconds);          // returns at once, the robot moves
+            void StopMove();                                                          // never throws
+            void ClearFaults();
+            auto TipPosition(const std::array<double, 7>& q) -> KDL::Vector;
             auto GetRobotState()    -> KinovaLiralab::RobotState;
             auto GetEEFrame()       -> KDL::Frame;
     };

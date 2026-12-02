@@ -1018,6 +1018,65 @@ namespace KinovaLiralab
          if(_realtimeThread.joinable()) _realtimeThread.join();   // no thread running: nothing to stop
     }
 
+    /* -------------- */
+    /* MANUAL CONTROL */
+    /* -------------- */
+    void Robot::StartManual()
+    {
+        StopApp();
+        auto servoing_mode = KORTEX::Base::ServoingModeInformation();
+        servoing_mode.set_servoing_mode(KORTEX::Base::ServoingMode::SINGLE_LEVEL_SERVOING);
+        _base->SetServoingMode(servoing_mode);
+    }
+
+    bool Robot::ReadManual(std::array<double, 7>& q, std::array<double, 7>& qVel)
+    {
+        KORTEX::BaseCyclic::Feedback feedback = _baseRealTime->RefreshFeedback();
+        KDL::JntArray kdlJoints(7);
+        for(int i = 0; i < 7; i++)
+        {
+            q[i] = std::remainder(static_cast<double>(feedback.actuators(i).position()), 360.0);
+            qVel[i] = feedback.actuators(i).velocity();
+            kdlJoints(i) = q[i] * M_PI / 180.0;
+        }
+        UpdateRobotState(feedback, kdlJoints);
+        return feedback.base().active_state() == KORTEX::Common::ArmState::ARMSTATE_IN_FAULT;
+    }
+
+    void Robot::MoveJoints(const std::array<double, 7>& q, double seconds)
+    {
+        KORTEX::Base::Action action;
+        action.set_name("panel manual move");
+        auto reach = action.mutable_reach_joint_angles();
+        for(int i = 0; i < 7; i++)
+        {
+            auto angle = reach->mutable_joint_angles()->add_joint_angles();
+            angle->set_joint_identifier(i);
+            angle->set_value(q[i] < 0 ? q[i] + 360.0 : q[i]);   // the robot uses [0, 360)
+        }
+        reach->mutable_constraint()->set_type(KORTEX::Base::JointTrajectoryConstraintType::JOINT_CONSTRAINT_DURATION);
+        reach->mutable_constraint()->set_value(seconds);
+        _base->ExecuteAction(action);
+    }
+
+    void Robot::StopMove()
+    {
+        try { _base->Stop(); }
+        catch (const std::exception& e) { std::cerr << "StopMove: " << e.what() << std::endl; }
+        catch (...)                     { std::cerr << "StopMove: unknown error" << std::endl; }
+    }
+
+    void Robot::ClearFaults() { _base->ClearFaults(); }
+
+    KDL::Vector Robot::TipPosition(const std::array<double, 7>& q)
+    {
+        KDL::JntArray kdlJoints(7);
+        for(int i = 0; i < 7; i++) kdlJoints(i) = q[i] * M_PI / 180.0;
+        KDL::Frame f;
+        _fkSolver->JntToCart(kdlJoints, f);
+        return f.p;
+    }
+
     void Robot::UpdateRobotState(const KORTEX::BaseCyclic::Feedback& baseFeedback, const KDL::JntArray& q)
     {
         std::vector<float> jointPositions(7);

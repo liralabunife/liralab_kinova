@@ -12,9 +12,12 @@
 // recorder / force sensor closed. EXIT (or Ctrl-C) ends the program from any state.
 //
 // Protocol: one line per message, see panel/PROTOCOL.md.
-//   client -> C++ : REGISTER <name> | FORCE | RECORD [samples] | STOP_RECORD | RUN | TARGET x;y;z;fz
+// MANUAL (from START, back with QUIT): arm only, see RunManual().
+//
+//   client -> C++ : MANUAL | JOG joint;deg;speed | MOVE q1;...;q7;speed | HAND ON/OFF | HALT | CLEAR_FAULTS
+//                   | REGISTER <name> | FORCE | RECORD [samples] | STOP_RECORD | RUN | TARGET x;y;z;fz
 //                   | TARE | RECOVERY | RESUME | QUIT | EXIT
-//   C++ -> client : STATE <name> | ROBOT <12 pose values>;[fx;fy;fz;] | INFO <text> | ERROR <text>
+//   C++ -> client : JOINTS q1;...;q7;moving;hand;fault (MANUAL) | STATE <name> | ROBOT <12 pose values>;[fx;fy;fz;] | INFO <text> | ERROR <text>
 //   (during hand guidance the pose is also sent every 200 ms, without forces)
 //
 // Include this header in one translation unit only (like DatasetRecorder.hpp and zForceControl.hpp).
@@ -25,8 +28,11 @@
 #include <DatasetRecorder.hpp>
 #include <CommandServer.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -35,7 +41,7 @@
 
 namespace KinovaLiralab
 {
-    enum class State { START, REGISTER_EPISODE, Z_FORCE_CONTROL, RECOVERY, EXIT };
+    enum class State { START, REGISTER_EPISODE, Z_FORCE_CONTROL, RECOVERY, MANUAL, EXIT };
 
     inline const char* ToString(State s)
     {
@@ -45,6 +51,7 @@ namespace KinovaLiralab
             case State::REGISTER_EPISODE: return "REGISTER_EPISODE";
             case State::Z_FORCE_CONTROL:  return "Z_FORCE_CONTROL";
             case State::RECOVERY:         return "RECOVERY";
+            case State::MANUAL:           return "MANUAL";
             case State::EXIT:             return "EXIT";
         }
         return "?";
@@ -74,6 +81,7 @@ namespace KinovaLiralab
                         case State::REGISTER_EPISODE: next = RunRegisterEpisode(); break;
                         case State::Z_FORCE_CONTROL:  next = RunZForceControl(); break;
                         case State::RECOVERY:         next = RunRecovery(); break;
+                        case State::MANUAL:           next = RunManual(); break;
                         case State::EXIT:             break;
                     }
                 }
@@ -96,7 +104,7 @@ namespace KinovaLiralab
         // ------------------------------------------------------------------ START
         State RunStart()
         {
-            Info("Waiting: REGISTER <dataset name> | FORCE | EXIT");
+            Info("Waiting: REGISTER <dataset name> | FORCE | MANUAL | EXIT");
             while (true)
             {
                 auto [cmd, arg] = Split(WaitCommand());
@@ -108,6 +116,7 @@ namespace KinovaLiralab
                     return State::REGISTER_EPISODE;
                 }
                 if (cmd == "FORCE") return State::Z_FORCE_CONTROL;
+                if (cmd == "MANUAL") return State::MANUAL;
                 if (cmd == "CONNECTED") { _server->Send("STATE START"); continue; }
                 if (cmd == "QUIT" || cmd == "DISCONNECTED") continue;
                 Error("unknown command in START: " + cmd);
@@ -239,17 +248,181 @@ namespace KinovaLiralab
             }
         }
 
+        // ------------------------------------------------------------------ MANUAL
+        // Arm only: one joint at a time (JOG), saved points (MOVE), hand guidance with the wrist button (HAND ON).
+        // Same rules as the KELO + Kinova demo panel: chosen peak speed, tip kept in a box, joint limits. The robot
+        // runs the move itself (reach joint angles with a duration), the loop here checks it and stops it:
+        //   - a joint off the straight path to the target, or faster than expected
+        //   - tip out of the box
+        //   - no progress (move refused or aborted by the robot)
+        // HAND ON: no moves are accepted, so that the arm stays free for the wrist button.
+        using Joints = std::array<double, 7>;
+
+        State RunManual()
+        {
+            _robot->StartManual();
+            Joints q{}, qVel{};
+            bool fault = _robot->ReadManual(q, qVel);
+            bool hand = false;
+            _manual = true;        // Leave() stops the robot whatever happens below
+            bool moving = false;
+            Joints q0{}, delta{};
+            double speed = 0, startExcess = 0;
+            auto t0 = std::chrono::steady_clock::now(), lastProgress = t0, lastSent = t0 - std::chrono::seconds(1);
+            double seconds = 0;
+            Info("Manual control: JOG, MOVE, HAND ON (wrist button), QUIT to leave");
+
+            auto halt = [&](const std::string& why) { _robot->StopMove(); moving = false; Error("move stopped: " + why); };
+
+            while (!_exitRequested)
+            {
+                auto line = _server->Pop(std::chrono::milliseconds(moving ? 20 : 50));
+                fault = _robot->ReadManual(q, qVel);
+                auto now = std::chrono::steady_clock::now();
+
+                if (line)
+                {
+                    std::cout << "<<< " << *line << std::endl;
+                    auto [cmd, arg] = Split(*line);
+                    if (cmd == "EXIT") return State::EXIT;
+                    if (IsQuit(cmd)) return State::START;
+                    if (cmd == "HALT") { _robot->StopMove(); if (moving) Info("Move stopped"); moving = false; }
+                    else if (cmd == "HAND" && (arg == "ON" || arg == "OFF"))
+                    {
+                        if (arg == "ON" && moving) { _robot->StopMove(); moving = false; }
+                        hand = arg == "ON";
+                        Info(hand ? "Hand guidance on: hold the button on the wrist and move the arm"
+                                  : "Hand guidance off: the arm holds this pose");
+                    }
+                    else if (cmd == "CLEAR_FAULTS") { _robot->ClearFaults(); Info("Faults cleared"); }
+                    else if (cmd == "JOG" || cmd == "MOVE")
+                    {
+                        std::string err;
+                        std::vector<double> v;
+                        Joints target = q;
+                        if (hand) err = "hand guidance is on";
+                        else if (moving) err = "a move is running";
+                        else if (fault) err = "the robot is in fault: clear it first";
+                        else if (!ParseNumbers(arg, v) || v.size() != (cmd == "JOG" ? 3u : 8u)) err = "wrong numbers: " + arg;
+                        else if (cmd == "JOG")
+                        {
+                            int j = static_cast<int>(v[0]) - 1;
+                            if (j < 0 || j > 6 || std::abs(v[1]) > JOG_MAX_DEG) err = "joint 1-7, at most " + std::to_string(int(JOG_MAX_DEG)) + " deg";
+                            else target[j] += v[1];
+                        }
+                        else for (int i = 0; i < 7; i++) target[i] = v[i];
+
+                        if (err.empty())
+                        {
+                            speed = std::clamp(v.back(), 1.0, MANUAL_MAX_SPEED);
+                            double largest = 0;
+                            for (int i = 0; i < 7; i++)
+                            {
+                                // joints 1, 3, 5, 7 have no limits: shortest way round
+                                delta[i] = JOINT_LIMIT[i] > 0 ? target[i] - q[i] : std::remainder(target[i] - q[i], 360.0);
+                                target[i] = JOINT_LIMIT[i] > 0 ? target[i] : std::remainder(target[i], 360.0);
+                                largest = std::max(largest, std::abs(delta[i]));
+                                if (JOINT_LIMIT[i] > 0 && std::abs(target[i]) > JOINT_LIMIT[i] && std::abs(target[i]) > std::abs(q[i]) + 0.1)
+                                    err = "joint " + std::to_string(i + 1) + " too close to its limit";
+                            }
+                            q0 = q;
+                            startExcess = BoxExcess(_robot->TipPosition(q0));
+                            if (err.empty()) err = CheckPath(q0, delta);
+                            if (err.empty() && largest < 0.05) { Info("Already there"); continue; }
+                            seconds = std::max(1.0, PEAK * largest / speed);   // all joints together, the fastest one peaks at "speed"
+                        }
+                        if (!err.empty()) { Error(cmd + " refused: " + err); }
+                        else
+                        {
+                            try
+                            {
+                                _robot->MoveJoints(target, seconds);
+                                moving = true;
+                                t0 = lastProgress = now;
+                            }
+                            catch (const std::exception& e) { halt(e.what()); }
+                        }
+                    }
+                    else Error("unknown command in MANUAL: " + cmd);
+                }
+                else if (moving)
+                {
+                    double worst = 0, fastest = 0;
+                    std::string why;
+                    for (int i = 0; i < 7; i++)
+                    {
+                        double done = std::remainder(q[i] - q0[i], 360.0);
+                        if (std::abs(delta[i]) > 170.0 && done * delta[i] < 0 && std::abs(done) > 90.0)
+                            done += delta[i] > 0 ? 360.0 : -360.0;             // about half a turn: same side as delta
+                        double lo = std::min(0.0, delta[i]) - PATH_TOL_DEG, hi = std::max(0.0, delta[i]) + PATH_TOL_DEG;
+                        if (done < lo || done > hi) why = "joint " + std::to_string(i + 1) + " off its path";
+                        worst = std::max(worst, std::abs(delta[i] - done));
+                        fastest = std::max(fastest, std::abs(qVel[i]));
+                    }
+                    if (fastest > 1.5 * speed + 3.0) why = "faster than the chosen speed";
+                    if (BoxExcess(_robot->TipPosition(q)) > std::max(startExcess, 0.0) + 0.01) why = "tip out of the safety box";
+                    if (fault) why = "robot in fault";
+                    if (fastest > 0.3) lastProgress = now;
+                    double elapsed = std::chrono::duration<double>(now - t0).count();
+                    if (!why.empty()) halt(why);
+                    else if (worst < 0.3 && fastest < 0.3) { moving = false; Info("Move done"); }
+                    else if (now - lastProgress > std::chrono::milliseconds(1500)) halt("the robot is not moving");
+                    else if (elapsed > 1.5 * seconds + 5.0) halt("too slow");
+                }
+
+                if (now - lastSent > std::chrono::milliseconds(150))
+                {
+                    lastSent = now;
+                    std::string msg = "JOINTS ";
+                    for (double a : q) { msg += std::to_string(a); msg += ';'; }
+                    msg += std::to_string(moving) + ";" + std::to_string(hand) + ";" + std::to_string(fault) + ";";
+                    _server->Send(msg);
+                    SendRobotState(_robot->GetRobotState(), nullptr);
+                }
+            }
+            return State::EXIT;
+        }
+
+        // How far the tip is outside the manual box [m], 0 inside. Arm base frame, z without upper limit.
+        static double BoxExcess(const KDL::Vector& p)
+        {
+            return std::max({0.0, 0.00 - p.x(), p.x() - 0.60, -0.60 - p.y(), p.y() - 0.60, 0.20 - p.z()});
+        }
+
+        // Straight joint path: "" if the tip stays in the box or, starting outside, only comes closer to it.
+        std::string CheckPath(const Joints& q0, const Joints& delta)
+        {
+            double start = BoxExcess(_robot->TipPosition(q0)), prev = start;
+            for (int k = 1; k <= 40; k++)
+            {
+                Joints q = q0;
+                for (int i = 0; i < 7; i++) q[i] += delta[i] * k / 40.0;
+                KDL::Vector p = _robot->TipPosition(q);
+                double ex = BoxExcess(p);
+                if (ex > 1e-3 && (start <= 1e-3 || ex > prev + 1e-4))
+                {
+                    char buf[120];
+                    snprintf(buf, sizeof(buf), "the tip would leave the safety box (x %.1f y %.1f z %.1f cm)", p.x() * 100, p.y() * 100, p.z() * 100);
+                    return buf;
+                }
+                prev = ex;
+            }
+            return "";
+        }
+
         // ------------------------------------------------------------------ helpers
         // Stops whatever the previous block left running. Safe to call more than once.
         void Leave()
         {
+            if (_manual) { _robot->StopMove(); _manual = false; }
+            if (_recorder) _recorder->RequestStop();
+            _robot->StopApp();                  // the arm first: nothing below may keep it free
             if (_recorder)
             {
                 if (_recording) { _recorder->StopRecord(); Info("Recording stopped, partial episode saved"); }
                 _recording = false;
                 _recorder.reset();
             }
-            _robot->StopApp();
             _zForce.reset();
             _forceSensor.reset();
             _setTare = false;
@@ -288,9 +461,8 @@ namespace KinovaLiralab
             return {line.substr(0, sp), start == std::string::npos ? "" : line.substr(start)};
         }
 
-        static bool ParseTarget(const std::string& arg, double& x, double& y, double& z, double& fz)
+        static bool ParseNumbers(const std::string& arg, std::vector<double>& v)
         {
-            std::vector<double> v;
             std::stringstream ss(arg);
             std::string token;
             try
@@ -299,7 +471,13 @@ namespace KinovaLiralab
                     if (!token.empty()) v.push_back(std::stod(token));
             }
             catch (...) { return false; }
-            if (v.size() != 4) return false;
+            return std::all_of(v.begin(), v.end(), [](double x) { return std::isfinite(x); });
+        }
+
+        static bool ParseTarget(const std::string& arg, double& x, double& y, double& z, double& fz)
+        {
+            std::vector<double> v;
+            if (!ParseNumbers(arg, v) || v.size() != 4) return false;
             x = v[0]; y = v[1]; z = v[2]; fz = v[3];
             return true;
         }
@@ -328,8 +506,16 @@ namespace KinovaLiralab
 
         static constexpr int DEFAULT_SAMPLES = 600;   // 60 s at 10 Hz, as in the old main.cpp
 
+        // MANUAL (degrees, deg/s)
+        static constexpr double JOG_MAX_DEG = 10.0;
+        static constexpr double MANUAL_MAX_SPEED = 30.0;
+        static constexpr double PATH_TOL_DEG = 3.0;
+        static constexpr double PEAK = 1.5;                                       // peak / average speed of a move
+        static constexpr double JOINT_LIMIT[7] = {0, 125.5, 0, 144.4, 0, 116.9, 0};   // URDF limit - 3 deg, 0 = continuous
+
         Robot* _robot;
         CommandServer* _server;
+        bool _manual = false;      // MANUAL entered: Leave() sends a stop to the robot
         std::atomic<bool> _exitRequested{false};
         State _state = State::START;
 

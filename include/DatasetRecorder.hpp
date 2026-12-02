@@ -33,6 +33,8 @@ private:
     KinovaLiralab::Robot* _robot;
     FILE* _csvFile;
     cv::VideoCapture _camera;
+    // 2 = short queue. Not 1: the card has nowhere to write while a frame is processed, skips one, 5 Hz instead of 10.
+    static constexpr int CAMERA_BUFFERS = 2;
     cv::Rect _roi;
     std::vector<KinovaLiralab::RobotState> _robotStates;
     std::vector<double*> _forceStates;  // from force sensor
@@ -40,11 +42,17 @@ private:
     std::atomic<bool> _stopRecording;
     std::thread _recordingThread;
     CanDevice* forceSensor;
+    // Before the recording starts: the live image for the panel (same crop as the saved ones)
+    std::thread _previewThread;
+    std::atomic<bool> _stopPreview{false};
+    void StartPreview();
+    void StopPreview();
     
 public:
     DatasetRecorder(const std::string folderName, KinovaLiralab::Robot* robot);
     bool ContainsPureGreenPixel(const cv::Mat& frame);
     void StartRecord(int samplesNumber = -1);
+    void RequestStop() { _stopRecording = true; }   // returns at once; StopRecord() also waits and writes the CSV
     void StopRecord();
     ~DatasetRecorder();
 };
@@ -73,6 +81,7 @@ DatasetRecorder::DatasetRecorder(const std::string folderName, KinovaLiralab::Ro
         _camera.open(id);
         _camera.set(cv::CAP_PROP_FRAME_WIDTH,  1280);
         _camera.set(cv::CAP_PROP_FRAME_HEIGHT, 720);
+        _camera.set(cv::CAP_PROP_BUFFERSIZE, CAMERA_BUFFERS);
         //_camera.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M','J','P','G'));
 
         //cap = cv2.VideoCapture("/dev/video0", cv2.CAP_V4L2)
@@ -102,6 +111,7 @@ DatasetRecorder::DatasetRecorder(const std::string folderName, KinovaLiralab::Ro
         _camera.open(id, cv::CAP_ANY);
         _camera.set(cv::CAP_PROP_FRAME_WIDTH,  1280);
         _camera.set(cv::CAP_PROP_FRAME_HEIGHT, 720);
+        _camera.set(cv::CAP_PROP_BUFFERSIZE, CAMERA_BUFFERS);
     }
 
     // === OPEN CAN COMUNICATIONS ===
@@ -137,24 +147,53 @@ DatasetRecorder::DatasetRecorder(const std::string folderName, KinovaLiralab::Ro
         fflush(_csvFile);
     }
     printf("-------------\nDATASET READY\n-------------");
+    StartPreview();
+}
+
+void DatasetRecorder::StartPreview()
+{
+    _stopPreview = false;
+    _previewThread = std::thread([this]()
+    {
+        const std::string out = "/dev/shm/aurovas_echo_rec.jpg", tmp = "/dev/shm/aurovas_echo_rec_tmp.jpg";
+        while (!_stopPreview && _camera.isOpened())
+        {
+            try
+            {
+                cv::Mat frame;
+                _camera >> frame;
+                if (frame.cols >= _roi.x + _roi.width && frame.rows >= _roi.y + _roi.height && cv::imwrite(tmp, frame(_roi)))
+                    std::rename(tmp.c_str(), out.c_str());
+            }
+            catch (const std::exception& e) { std::cerr << "Preview: " << e.what() << std::endl; return; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        }
+    });
+}
+
+void DatasetRecorder::StopPreview()
+{
+    _stopPreview = true;
+    if (_previewThread.joinable()) _previewThread.join();
 }
 
 
 void DatasetRecorder::StartRecord(int sampleNumber)
 {
     if(_recordingThread.joinable()) {std::cout << "RECORDING ALREADY RUNNING\n"; return;}
+    StopPreview();                      // the recording thread reads the camera from here on
     _stopRecording = false;
     _recordingThread = std::thread([this, sampleNumber]()
     {
         /* WAIT FOR CAMERA TO OPEN */
-        while(!_camera.isOpened())
+        while(!_camera.isOpened() && !_stopRecording)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
             std::cout << "Waiting for camera to open...\n";
         }
 
         /* WAIT FOR FIRST CAN MSG */
-        while (!forceSensor->IsWrenchReady())
+        while (!forceSensor->IsWrenchReady() && !_stopRecording)
         {
             forceSensor->Receive();
             std::cout << "Waiting for can msgs...\n";
@@ -167,14 +206,16 @@ void DatasetRecorder::StartRecord(int sampleNumber)
         _forceStates.clear();
         std::vector<double> timestamps;
 
+        // Frames queued before RECORD are old: drop them
+        for (int i = 0; i < CAMERA_BUFFERS; i++) _camera.grab();
+
         auto t0 = clock::now();
 
         int recordedFrames = 0;
-        int32_t sampleTime = 100; // millis
         double wrench[6];
         
 
-        while ((sampleNumber > 0 && remainingSample > 0) || (sampleNumber <= 0 && !_stopRecording))
+        while (!_stopRecording && (sampleNumber <= 0 || remainingSample > 0))     // a stop also ends a fixed number of samples
         {
             if(sampleNumber > 0) {remainingSample--; std::cout << "Remaining samples: " << remainingSample << " \n";};
 
@@ -182,6 +223,8 @@ void DatasetRecorder::StartRecord(int sampleNumber)
             cv::Mat frame;
             cv::Mat gray;
 
+            // Waits for the next frame: the capture card sets the pace (10 fps in YUYV 1280x720). No sleep in this loop:
+            // slower than the card, the queue fills up and the image is about 0.4 s older than pose and force.
             _camera >> frame;   // cattura frame
 
             if (frame.empty()) continue;
@@ -216,8 +259,6 @@ void DatasetRecorder::StartRecord(int sampleNumber)
             _forceStates.push_back(wrenchCopy);
             timestamps.push_back(timestamp);
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(sampleTime));
-
             recordedFrames++;
         }
 
@@ -226,7 +267,7 @@ void DatasetRecorder::StartRecord(int sampleNumber)
         // === SCRITTURA CSV ===
         std::cout << "Robot States: " << _robotStates.size() << std::endl;
         std::cout << "Force sensor states: " << _forceStates.size() << std::endl;
-        std::cout << "Frames: " << _frames.size() << std::endl;
+        std::cout << "Frames: " << recordedFrames << std::endl;
 
         for (size_t i = 0; i < _robotStates.size(); ++i)
         {
@@ -296,6 +337,7 @@ void DatasetRecorder::StopRecord()
 }
 DatasetRecorder::~DatasetRecorder()
 {
+    StopPreview();
     StopRecord();                       // a running thread must be joined before destruction
     if (_csvFile) fclose(_csvFile);
     for (double* f : _forceStates) delete[] f;

@@ -130,6 +130,9 @@ void ZForceControl::RunControlHybrid(double xTarget, double yTarget, double fzTa
     KinovaLiralab::RobotState newState = _robot->GetRobotState();
     _forceSensor->ReceiveAllForceAndTorque();
     _forceSensor->GetWrenchCompensated(_wrench, newState);
+    // First call: there is no previous z target yet. Start from the current z, otherwise z_delta_world = 0 gives an error
+    // of about -45 N and a 2 cm step down whatever the target force is.
+    if (!_rotationInitialized) z_delta_world.p[2] = newState._eePose[2];
     //std::cout << (fzTarget - 50.0 * (newState._eePose[2] - z_delta_world.p[2])) << std::endl;
     double error = fzTarget - _wrench[2]- 100.0 * (newState._eePose[2] - z_delta_world.p[2]);
 
