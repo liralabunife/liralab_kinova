@@ -128,6 +128,8 @@ void ZForceControl::RunControlHybrid(double xTarget, double yTarget, double fzTa
     _forceSensor->ReceiveAllForceAndTorque();
     _forceSensor->GetWrenchCompensated(_wrench, newState);
     //std::cout << (fzTarget - 50.0 * (newState._eePose[2] - z_delta_world.p[2])) << std::endl;
+    if (!_rotationInitialized)
+        z_delta_world.p[2] = newState._eePose[2];
     double error = fzTarget - _wrench[2]- 100.0 * (newState._eePose[2] - z_delta_world.p[2]);
 
     auto now = std::chrono::steady_clock::now();

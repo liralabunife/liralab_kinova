@@ -72,6 +72,7 @@ DatasetRecorder::DatasetRecorder(const std::string folderName, KinovaLiralab::Ro
         _camera.open(id);
         _camera.set(cv::CAP_PROP_FRAME_WIDTH,  1280);
         _camera.set(cv::CAP_PROP_FRAME_HEIGHT, 720);
+        _camera.set(cv::CAP_PROP_BUFFERSIZE, 2);
         //_camera.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M','J','P','G'));
 
         //cap = cv2.VideoCapture("/dev/video0", cv2.CAP_V4L2)
@@ -101,6 +102,7 @@ DatasetRecorder::DatasetRecorder(const std::string folderName, KinovaLiralab::Ro
         _camera.open(id, cv::CAP_ANY);
         _camera.set(cv::CAP_PROP_FRAME_WIDTH,  1280);
         _camera.set(cv::CAP_PROP_FRAME_HEIGHT, 720);
+        _camera.set(cv::CAP_PROP_BUFFERSIZE, 2);
     }
 
     // === OPEN CAN COMUNICATIONS ===
@@ -157,10 +159,12 @@ void DatasetRecorder::StartRecord(int sampleNumber)
         _forceStates.clear();
         std::vector<double> timestamps;
 
+        for (int i = 0; i < 2; i++)
+            _camera.grab();
+
         auto t0 = clock::now();
 
         int recordedFrames = 0;
-        int32_t sampleTime = 100; // millis
         double wrench[6];
         
 
@@ -205,8 +209,6 @@ void DatasetRecorder::StartRecord(int sampleNumber)
             _robotStates.push_back(newState);
             _forceStates.push_back(wrenchCopy);
             timestamps.push_back(timestamp);
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(sampleTime));
 
             recordedFrames++;
         }

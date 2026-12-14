@@ -22,7 +22,7 @@
         this->StartTransmission();
         this->BlockTransmission();
         this->GetFullScale();
-        this->SetDataRate(1000000);
+        this->SetDataRate(10);
         this->StartTransmission();
 
         return true;
