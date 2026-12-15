@@ -7,7 +7,7 @@ Standard library only. Serves index.html and a small JSON API:
 
 The panel is the client of liralab_state_machine (TCP, see PROTOCOL.md) and answers its lock-step force loop:
   Constant force  TARGET x0;y0;z;fz at loop_hz, x0/y0 = where the probe was at START, fz = target force on the page
-  Policy (IL)     one STEP to the ML server (ml/ml_server.py, TCP 5027: segmentation + ACT) per loop step, its
+  Policy (IL)     one STEP to the ML server (ml/ml_server.py, TCP 5027: segmentation + ACT or diffusion) per loop step, its
                   action is sent as TARGET (at most loop_hz); the run ends when the aorta is found
 
   python3 panel/panel.py                         # simulation (a fake state machine), http://127.0.0.1:8095
@@ -854,6 +854,13 @@ class Panel:
 
     def scan_networks(self):
         for nid, net in self.networks.items():
+            if "choices" in net:                              # fixed list (sampler of the diffusion policies)
+                items = [{"path": c["path"], "label": c["label"]} for c in net["choices"]]
+                self.choices[nid] = {"list": items, "source": "fixed"}
+                if self.selected.get(nid) not in [c["path"] for c in items]:
+                    self.selected.pop(nid, None)
+                    self.user_picked.discard(nid)
+                continue
             pats = net.get("glob", [])
             pats = [pats] if isinstance(pats, str) else pats
             paths = [] if self.mock else sorted({p for g in pats for p in glob.glob(expand(g), recursive=True)})
@@ -1068,9 +1075,11 @@ class Panel:
         nets = ctrl.get("networks", [])
         cfg = {"host_root": ROOT, "seg_model": self.networks.get("seg_aorta", {}).get("model", "HarDMSEG")}
         cfg.update(self.ml_cfg.get("params", {}))
-        for nid, key in (("seg_aorta", "seg"), ("policy", "policy"), ("source", "source")):
+        for nid, key in (("seg_aorta", "seg"), ("policy", "policy"), ("source", "source"), ("sampler", "sampler")):
             if nid in nets:
                 cfg[key] = self.selected.get(nid)
+        if "sampler" in cfg and not self.checkpoint_label(cfg.get("policy") or "").endswith("diffusion"):
+            del cfg["sampler"]                               # ACT: no sampler, and no reload when it changes
         return json.dumps(cfg, sort_keys=True)
 
     def ml_load(self):
@@ -1449,7 +1458,8 @@ class Panel:
                 if nid in self.networks and path in [c["path"] for c in self.choices[nid]["list"]]:
                     self.selected[nid] = path
                     self.user_picked.add(nid)
-                    self.log(f"{self.networks[nid]['label']}: {self.checkpoint_label(path)}")
+                    label = next(c["label"] for c in self.choices[nid]["list"] if c["path"] == path)
+                    self.log(f"{self.networks[nid]['label']}: {label}")
             if "dataset" in a:
                 self.dataset = str(a["dataset"]).strip()
             if "samples" in a:
@@ -1733,7 +1743,7 @@ class Panel:
             "fz_target": self.fz_target,
             "fz_max": self.fz_max,
             "loop_hz": self.loop_hz,
-            "networks": {nid: {"label": n["label"], "choices": self.choices[nid]["list"],
+            "networks": {nid: {"label": n["label"], "choices": self.choices[nid]["list"], "only_for": n.get("only_for"),
                                "source": self.choices[nid]["source"], "selected": self.selected.get(nid)}
                          for nid, n in self.networks.items()},
             "run_time": (time.time() - self.t_run) if self.t_run and ph in (RUNNING, PAUSED, RECORDING) else None,

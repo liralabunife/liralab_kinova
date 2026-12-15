@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aurovas ML client: ultrasound -> segmentation -> ACT policy -> force-control target.
+"""Aurovas ML client: ultrasound -> segmentation -> ACT or diffusion policy -> force-control target.
 
 Runs in the aurovas-ml container (GPU). It does NOT talk to the C++: the web panel stays the only client of
 liralab_state_machine and, in force control with the "Policy (IL)" controller, asks this server one action per
@@ -7,7 +7,8 @@ loop step. Same computation as ACT/liralab/liralab_GUI.py (__run_aorta_force_con
 
   frame -> 640x360 -> ROI 256x256 -> Segmentator (HarD-MSEG) -> mask, diameter (enclosing circle)
   image  = [R: ultrasound, G: mask, B: mask] / 255             state = [x, y, z (from the initial pose), fx, fy, fz]
-  action = ACTPolicy.select_action -> x, y, z (initial-pose frame), fz -> clip +-force_limit, low-pass
+  action = policy.select_action -> x, y, z (initial-pose frame), fz -> clip +-force_limit, low-pass
+           (lerobot ACT or Diffusion Policy; diffusion: chosen sampler, U-Net as matmul in a CUDA graph, see FastUNet)
   target = T_initial_0 * action                                 done = diameter > min_diameter in frames_to_success frames
 
 Differences from the GUI, same results: the HarD-MSEG forward runs in a CUDA graph (checked against the normal
@@ -203,14 +204,99 @@ class Seg:
         return float((a == b).mean())
 
 
+POLICY_TYPES = ("act", "diffusion")
+
+
+class FastUNet(torch.nn.Module):
+    """The U-Net of a lerobot diffusion policy, faster on the Jetson, same numbers.
+
+    Two changes, nothing else: every Conv1d is computed as one matrix product (im2col): on sequences of 16 steps cuDNN
+    picks a slow kernel, the product is the same sum in another order; and the whole U-Net forward runs in a CUDA graph
+    (batch 1), replayed for every denoising step. Checked against the original U-Net when built (check())."""
+
+    def __init__(self, unet, horizon, action_dim, cond_dim, device):
+        super().__init__()
+        self.unet = unet
+        self.convs = [c for c in unet.modules() if isinstance(c, torch.nn.Conv1d)]
+        self.x = torch.zeros(1, horizon, action_dim, device=device)
+        self.t = torch.zeros(1, dtype=torch.long, device=device)
+        self.c = torch.zeros(1, cond_dim, device=device)
+        self.graph = None
+
+    @staticmethod
+    def _matmul_conv(conv):
+        (k,), (p,), (s,) = conv.kernel_size, conv.padding, conv.stride
+        if conv.dilation != (1,) or conv.groups != 1 or conv.padding_mode != "zeros":
+            raise ValueError(f"Conv1d not supported: {conv}")
+        w = conv.weight.detach().reshape(conv.out_channels, -1).t().contiguous()       # (in * k, out)
+        b = None if conv.bias is None else conv.bias.detach()
+
+        def forward(x):
+            cols = torch.nn.functional.pad(x, (p, p)).unfold(2, k, s)                 # (B, in, L, k)
+            n, ci, length, _ = cols.shape
+            cols = cols.permute(0, 2, 1, 3).reshape(n * length, ci * k)
+            y = cols @ w if b is None else torch.addmm(b, cols, w)
+            return y.reshape(n, length, -1).transpose(1, 2)
+        return forward
+
+    def build(self):
+        for c in self.convs:
+            c.forward = self._matmul_conv(c)                  # instance attribute: the class forward stays for restore()
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side), torch.no_grad():
+            for _ in range(3):
+                self.unet(self.x, self.t, global_cond=self.c)
+        torch.cuda.current_stream().wait_stream(side)
+        g = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(g):
+            self.y = self.unet(self.x, self.t, global_cond=self.c)
+        self.graph = g
+
+    def restore(self):
+        for c in self.convs:
+            c.__dict__.pop("forward", None)
+        self.graph = None
+
+    def check(self, timesteps):
+        """Largest difference from the original U-Net (cuDNN, no graph) on random inputs, relative to its output."""
+        worst = 0.0
+        with torch.no_grad():
+            for t in timesteps:
+                x, c = torch.randn_like(self.x), torch.randn_like(self.c)
+                tt = torch.full_like(self.t, int(t))
+                saved = [c_.__dict__.pop("forward", None) for c_ in self.convs]
+                ref = self.unet(x, tt, global_cond=c)
+                for c_, f in zip(self.convs, saved):
+                    if f is not None:
+                        c_.forward = f
+                out = self(x, tt, global_cond=c)
+                worst = max(worst, float((out - ref).abs().max() / ref.abs().max().clamp_min(1e-6)))
+        return worst
+
+    def forward(self, x, timestep, global_cond=None):
+        if self.graph is None or x.shape != self.x.shape:
+            return self.unet(x, timestep, global_cond=global_cond)
+        self.x.copy_(x)
+        self.t.copy_(timestep.reshape(self.t.shape) if torch.is_tensor(timestep) else torch.full_like(self.t, int(timestep)))
+        self.c.copy_(global_cond)
+        self.graph.replay()
+        return self.y.clone()
+
+
 class Policy:
+    """lerobot policy of the force control: act or diffusion (state 6, action 4, one ultrasound image).
+
+    select_action as in lerobot (and liralab_lerobot_control.py): a chunk is computed when the queue of actions is empty,
+    then one action per step. Diffusion: the sampler can be changed (set_sampler): "DDPM-100" = as trained."""
+
     def __init__(self, path, device, tmpdir):
-        from lerobot.policies.act.modeling_act import ACTPolicy
         self.random = path == "random"
         self.device = device
         if self.random:                                   # timing tests only: same architecture, no normalization
             from lerobot.configs.types import FeatureType, PolicyFeature
             from lerobot.policies.act.configuration_act import ACTConfig
+            from lerobot.policies.act.modeling_act import ACTPolicy
             cfg = ACTConfig(
                 input_features={"observation.images.top": PolicyFeature(FeatureType.VISUAL, (3, 256, 256)),
                                 "observation.state": PolicyFeature(FeatureType.STATE, (6,))},
@@ -219,29 +305,97 @@ class Policy:
             self.policy = ACTPolicy(cfg)
             self.pre = self.post = None
         else:
-            from lerobot.policies.factory import make_pre_post_processors
-            path = self._compatible(path, tmpdir)
-            self.policy = ACTPolicy.from_pretrained(path)
+            from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+            path, kind = self._compatible(path, tmpdir)
+            self.policy = get_policy_class(kind).from_pretrained(path)
             self.pre, self.post = make_pre_post_processors(
                 self.policy.config, path, preprocessor_overrides={"device_processor": {"device": str(device)}})
         self.policy.to(device).eval()
-        self.policy.reset()
+        self.kind = self.policy.name
         c = self.policy.config
         self.state_dim = c.input_features["observation.state"].shape[0]
         self.action_dim = c.output_features["action"].shape[0]
-        self.desc = f"chunk {c.chunk_size}, n_action_steps {c.n_action_steps}, state {self.state_dim}, action {self.action_dim}"
+        self.fast, self.fast_note = None, ""
+        if self.kind == "diffusion":
+            self.trained_sampler = f"{c.noise_scheduler_type}-{c.num_inference_steps or c.num_train_timesteps}"
+            self.sampler = None
+            self.set_sampler(None)
+            self._fast_unet()
+        self.policy.reset()
+
+    @property
+    def desc(self):
+        c = self.policy.config
+        if self.kind == "diffusion":
+            return (f"diffusion, sampler {self.sampler}{' (as trained)' if self.sampler == self.trained_sampler else ''}, "
+                    f"n_obs_steps {c.n_obs_steps}, horizon {c.horizon}, n_action_steps {c.n_action_steps}, "
+                    f"U-Net {self.fast_note}, state {self.state_dim}, action {self.action_dim}")
+        return f"{self.kind}, chunk {c.chunk_size}, n_action_steps {c.n_action_steps}, state {self.state_dim}, action {self.action_dim}"
+
+    def set_sampler(self, spec):
+        """Diffusion only. spec "DDPM-100" / "DDIM-10" ...; None or "" = the one of the training config.
+        DDIM on a network trained with DDPM: same noise schedule (betas) and the same trained network, fewer denoising
+        steps (as the Diffusion Policy paper does on the real robot). Same parameters as lerobot's DiffusionModel."""
+        if self.kind != "diffusion":
+            return
+        spec = (spec or self.trained_sampler).upper()
+        if spec == self.sampler:
+            return
+        name, _, steps = spec.partition("-")
+        c = self.policy.config
+        if name not in ("DDPM", "DDIM") or not steps.isdigit() or not 1 <= int(steps) <= c.num_train_timesteps:
+            raise ValueError(f"sampler {spec}: DDPM-n or DDIM-n with 1 <= n <= {c.num_train_timesteps}")
+        from lerobot.policies.diffusion.modeling_diffusion import _make_noise_scheduler
+        m = self.policy.diffusion
+        m.noise_scheduler = _make_noise_scheduler(
+            name, num_train_timesteps=c.num_train_timesteps, beta_start=c.beta_start, beta_end=c.beta_end,
+            beta_schedule=c.beta_schedule, clip_sample=c.clip_sample, clip_sample_range=c.clip_sample_range,
+            prediction_type=c.prediction_type)
+        m.num_inference_steps = int(steps)
+        self.sampler = spec
+
+    def _fast_unet(self):
+        if self.device.type != "cuda":
+            self.fast_note = "normal (CPU)"
+            return
+        c, m = self.policy.config, self.policy.diffusion
+        obs = {"observation.state": torch.zeros(1, c.n_obs_steps, self.state_dim, device=self.device)}
+        if c.image_features:                              # global_cond_dim of DiffusionModel, from a dummy observation
+            shape = next(iter(c.image_features.values())).shape
+            obs["observation.images"] = torch.zeros(1, c.n_obs_steps, len(c.image_features), *shape, device=self.device)
+        with torch.no_grad():
+            cond_dim = m._prepare_global_conditioning(obs).shape[-1]
+        fast = FastUNet(m.unet, c.horizon, self.action_dim, cond_dim, self.device)
+        try:
+            fast.build()
+            err = fast.check([0, c.num_train_timesteps // 2, c.num_train_timesteps - 1])
+        except Exception as e:
+            fast.restore()
+            self.fast_note = "normal"
+            log(f"policy: fast U-Net not possible ({type(e).__name__}: {str(e)[:120]}), normal forward")
+            return
+        if err > 1e-3:
+            fast.restore()
+            self.fast_note = "normal"
+            log(f"policy: fast U-Net differs from the original by {err:.1e}, normal forward")
+            return
+        m.unet = fast
+        self.fast = fast
+        self.fast_note = f"matmul + CUDA graph (= original within {err:.0e})"
 
     @staticmethod
     def _compatible(path, tmpdir):
         """Checkpoint of a newer lerobot: the same files (links) with a config.json without the fields this version does
-        not know. Only empty fields are dropped; one with a value could change the network, so it is an error."""
+        not know. Only empty fields are dropped; one with a value could change the network, so it is an error.
+        Returns (folder to load, policy type)."""
         import dataclasses
-        from lerobot.policies.act.configuration_act import ACTConfig
+        from lerobot.policies.factory import get_policy_class
         with open(os.path.join(path, "config.json")) as f:
             cfg = json.load(f)
-        if cfg.get("type") != "act":
-            raise ValueError(f"policy type {cfg.get('type')}: only act is supported")
-        unknown = set(cfg) - {f.name for f in dataclasses.fields(ACTConfig)} - {"type"}
+        kind = cfg.get("type")
+        if kind not in POLICY_TYPES:
+            raise ValueError(f"policy type {kind}: supported {', '.join(POLICY_TYPES)}")
+        unknown = set(cfg) - {f.name for f in dataclasses.fields(get_policy_class(kind).config_class)} - {"type"}
         used = [k for k in unknown if cfg[k] not in (None, False, [], {}, "")]
         if used:
             raise ValueError(f"policy saved by a newer lerobot, unknown settings: {used}")
@@ -254,7 +408,7 @@ class Policy:
             json.dump({k: v for k, v in cfg.items() if k not in unknown}, f, indent=2)
         if unknown:
             log(f"policy config: ignored empty fields of a newer lerobot: {sorted(unknown)}")
-        return d
+        return d, kind
 
     def reset(self):
         self.policy.reset()
@@ -305,6 +459,7 @@ class Server:
     # ---------------------------------------------------------------- commands
     def load(self, cfg):
         """cfg: {"seg": path|"random", "seg_model": "HarDMSEG", "policy": path|"random"|null, "source": "/dev/video0"|file,
+                 "sampler": "DDIM-10"|"DDPM-100"|"" (diffusion policies; empty = as trained),
                  "host_root": "/home/x/Code/Aurovas", + optional DEFAULTS keys}"""
         if cfg.get("host_root"):
             self.args.host_root = cfg["host_root"]
@@ -327,11 +482,13 @@ class Server:
                     self.policy_cache.clear()
                     self.policy_cache[pol] = Policy(pol, self.device, self.tmp)
                 self.policy = self.policy_cache[pol]
+                self.policy.set_sampler(cfg.get("sampler"))       # diffusion only; empty = as trained
             if self.policy.state_dim != 6 or self.policy.action_dim != 4:
                 raise ValueError(f"policy has state {self.policy.state_dim} / action {self.policy.action_dim}, "
                                  "force control needs state 6 (x y z fx fy fz) and action 4 (x y z fz)")
-            msgs.append(f"policy {'random' if pol == 'random' else os.path.basename(os.path.dirname(os.path.dirname(pol)))}"
-                        f" ({self.policy.desc})")
+            parts = pol.rstrip("/").split("/")                 # .../<name>/checkpoints/<step>/pretrained_model
+            name = f"{parts[-4]} {parts[-2]}" if len(parts) >= 4 and parts[-3] == "checkpoints" else parts[-1]
+            msgs.append(f"policy {'random' if pol == 'random' else name} ({self.policy.desc})")
 
         src = self.path(cfg.get("source") or "")
         if not src:

@@ -626,7 +626,9 @@ function renderMode() {
 }
 
 function netsHTML(ids, locked) {
-  return ids.map(nid => {
+  // 'only_for': the choice is shown only for policies of that type (sampler: diffusion)
+  const pol = S.networks.policy, polLabel = pol ? ((pol.choices.find(c => c.path === pol.selected) || {}).label || '') : '';
+  return ids.filter(nid => !S.networks[nid].only_for || polLabel.endsWith(S.networks[nid].only_for)).map(nid => {
     const n = S.networks[nid];
     const opts = n.choices.map(c => `<option value="${esc(c.path)}" ${c.path===n.selected ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
     return `<div class="opt"><span class="k">${esc(n.label)}</span>

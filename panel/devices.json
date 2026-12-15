@@ -1,5 +1,5 @@
 {
-  "_comment": "Panel configuration. {repo} = this repository, {root} = the Aurovas folder that contains it (ACT, datasets, models). devices: shown in the Devices card; in --real mode 'start' runs (kept as a process unless 'oneshot'), 'stop' (optional) runs to stop it, 'check' (exit 0 = on; '@cpp' / '@ml' = panel connected to the state machine / ML server) is polled every 2 s, 'requires' must be on first, 'actions' are extra one-shot buttons. apps: the two blocks of the C++ state machine (REGISTER networks: live segmentation of the recorded frames, display only, needs the ML device); a controller with client 'panel' is run by the panel, with client 'ml' by the ML server (ml/ml_server.py); 'todo' = not available yet. networks: choices found with 'glob' ('examples' only in simulation), 'random' adds random weights with --sim-robot (timing tests). ml.params: the constants of ACT/liralab/liralab_lerobot_control.py, except force_limit (N the policy can ask for): 15 here, 12 there. ft_live: the 'Live view' button of the F/T sensor (panel reads the CAN bus itself; scales as the C++).",
+  "_comment": "Panel configuration. {repo} = this repository, {root} = the Aurovas folder that contains it (ACT, datasets, models). devices: shown in the Devices card; in --real mode 'start' runs (kept as a process unless 'oneshot'), 'stop' (optional) runs to stop it, 'check' (exit 0 = on; '@cpp' / '@ml' = panel connected to the state machine / ML server) is polled every 2 s, 'requires' must be on first, 'actions' are extra one-shot buttons. apps: the two blocks of the C++ state machine (REGISTER networks: live segmentation of the recorded frames, display only, needs the ML device); a controller with client 'panel' is run by the panel, with client 'ml' by the ML server (ml/ml_server.py); 'todo' = not available yet. networks: choices found with 'glob' ('examples' only in simulation) or a fixed list 'choices', 'random' adds random weights with --sim-robot (timing tests), 'only_for' shows the choice only for policies of that type (sampler: diffusion policies; ACT ignores it). ml.params: the constants of ACT/liralab/liralab_lerobot_control.py, except force_limit (N the policy can ask for): 15 here, 12 there. ft_live: the 'Live view' button of the F/T sensor (panel reads the CAN bus itself; scales as the C++).",
   "cpp": {
     "host": "127.0.0.1",
     "port": 5026,
@@ -145,7 +145,8 @@
           "networks": [
             "source",
             "seg_aorta",
-            "policy"
+            "policy",
+            "sampler"
           ]
         }
       }
@@ -196,6 +197,16 @@
         "/home/legion/PycharmProjects/lerobot/outputs/train/AAA_smolvla_01/checkpoints/040000/pretrained_model"
       ],
       "random": true
+    },
+    "sampler": {
+      "label": "Sampler",
+      "only_for": "diffusion",
+      "choices": [
+        {"path": "DDIM-10", "label": "DDIM 10 steps (chunk step ~130 ms)"},
+        {"path": "DDIM-16", "label": "DDIM 16 steps (chunk step ~170 ms)"},
+        {"path": "DDPM-100", "label": "DDPM 100 steps, as trained (chunk step ~0.55 s: the force loop waits)"}
+      ],
+      "default": "DDIM-10"
     }
   },
   "safety_box": {
