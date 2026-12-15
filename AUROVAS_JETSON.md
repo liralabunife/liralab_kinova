@@ -99,14 +99,22 @@ z ≥ 20 cm, arm base frame): **the probe sticks out of it**, and nothing checks
 1. Mode **Force control**, subject Phantom / Patient, controller:
    - **Constant force**: the probe stays where it is at START and presses with the *push* of the Force card (N).
      The sensor reads a push as a **negative Fz**: 5 N of push = Fz −5.
-   - **Policy (IL)**: segmentation + ACT policy move the probe and set the force; the run stops by itself when the
+   - **Policy (IL)**: segmentation + policy (ACT or diffusion) move the probe and set the force; the run stops by itself when the
      aorta is found (diameter > 9 mm in 10 frames).
      A window then shows the results (diameter, time, push, position, image); *🎯 Result* in the Mode card opens it again. Needs ML (GPU). Choose image source, segmentation and policy.
+     Diffusion policies also have a **Sampler**: DDIM 10 (default), DDIM 16, or DDPM 100 as trained (the force loop
+     then waits ~0.5 s every 8 steps). `ml/check_diffusion.py` compares the samplers on recorded episodes.
+   - **test name** (optional): name of the run record (letters, digits, `_ . -`).
    - **Grid search**: not available yet (needs a GRID state in the C++).
 2. **HAND GUIDANCE** (H): put the probe on the belly by hand. With Policy (IL) the networks load now and the
    segmented ultrasound appears.
 3. **START** (S): 3 s of torque control, tare of the sensor, then the loop at 10 Hz (force chart, HUD in full screen).
 4. **PAUSE** (P) holds the pose, **STOP** / space bar back to START.
+
+Every force-control run is saved, from the first loop step to START, in `~/Code/Aurovas/runs/<date_time>_<test name>`
+(no name: policy and sampler, or the push): `run.json` (what was used, how it ended), `steps.csv` (one row per step:
+robot pose and wrench, the TARGET sent, diameter, ML time) and `log.txt`. The whole panel log is in
+`runs/panel_log/<date>.log`. No images. Code: `panel/runlog.py`.
 
 Full screen ultrasound: **F** or double click. **Path 3D** (next to Mask and Center) shows the path of the robot in the current
 phase over the image: drag to rotate, double click to reset. The results window has the path from START.

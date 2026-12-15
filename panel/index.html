@@ -287,6 +287,9 @@
       </div>
 
       <div id="opts-force" hidden>
+        <div class="opt"><span class="k">test name</span>
+          <div class="row" style="margin:0"><input id="run-name" style="flex:1;min-width:0" placeholder="optional: letters, digits, _ . -"></div></div>
+        <div class="note" id="run-note"></div>
         <div class="opt"><span class="k">subject</span>
           <div class="seg"><button data-phantom="1">Phantom</button><button data-phantom="0">Patient</button></div></div>
         <div class="opt"><span class="k">controller</span><div class="seg" id="controllers"></div></div>
@@ -579,6 +582,9 @@ function renderMode() {
   $('opts-force').hidden = S.app !== 'FORCE';
 
   setValue('dataset', S.dataset); $('dataset').disabled = busy; $('new-name').disabled = busy;
+  setValue('run-name', S.run_name || ''); $('run-name').disabled = !!S.run_saving;
+  $('run-note').textContent = S.run_saving ? `Saving this test in runs/${S.run_saving}`
+    : `START saves the test in runs/<date_time>_${S.run_name || '<policy or force>'}` + (S.last_run ? ` · last: ${S.last_run}` : '');
   setValue('samples', S.samples); $('samples').disabled = locked;
   setValue('fz-target', S.fz_target); $('fz-target').max = S.fz_max;
 
@@ -1003,6 +1009,7 @@ document.addEventListener('change', e => {
   if (t.tagName === 'SELECT') t.blur();        // the space bar must be STOP again
   if (t.dataset.net) act('options', { network: t.dataset.net, path: t.value });
   if (t.id === 'dataset') act('options', { dataset: t.value });
+  if (t.id === 'run-name') act('options', { run_name: t.value });
   if (t.id === 'k-speed') act('manual_speed', { speed: +t.value });
   if (t.id === 'samples') act('options', { samples: t.value });
   if (t.id === 'fz-target') act('options', { fz: t.value });

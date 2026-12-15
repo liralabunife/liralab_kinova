@@ -35,6 +35,8 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from runlog import NAME_RE, DailyLog, RunLog, code_version
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 ROOT = os.path.dirname(REPO)          # the Aurovas folder: liralab_kinova, ACT, datasets, models
@@ -764,6 +766,14 @@ class Panel:
         self.loop_hz = float(cpp.get("loop_hz", 10))
         self.fz_max = float(cfg.get("force_max", 12.0))
         self.datasets_dir = os.path.normpath(expand(cfg.get("datasets_dir", "{repo}/../datasets")))
+        # record of the runs on disk (runlog.py): one folder per force-control run, the panel log by day
+        self.runs_dir = os.path.normpath(expand(cfg.get("runs_dir", "{repo}/../runs")))
+        self.daily = None if mock else DailyLog(os.path.join(self.runs_dir, "panel_log"))
+        self.code_version = code_version(REPO)
+        self.run_name = ""                # name given on the page (optional): runs/<date_time>_<name>
+        self.runlog = None
+        self.run_outcome = None           # first cause of the end of the run
+        self.last_run = None              # folder name of the latest saved run
 
         # selection on the page
         self.app = None
@@ -831,6 +841,11 @@ class Panel:
         with self.lock:
             self._log_id += 1
             self._log.append({"id": self._log_id, "t": time.strftime("%H:%M:%S"), "text": text, "level": level})
+            t = time.time()
+            if self.daily:
+                self.daily.write(t, level, text)
+            if self.runlog:
+                self.runlog.log(t, level, text)
         if not self.mock or level != "info":
             print(f"[{level}] {text}", flush=True)
 
@@ -987,6 +1002,7 @@ class Panel:
                         if not self.loop_active:
                             self.loop_active = True
                             self.t_run = time.time()
+                            self.run_begin()
                             self.log(f"Force loop running at {self.loop_hz:g} Hz, holding x={self.hold[0]:.3f} y={self.hold[1]:.3f}"
                                      if self.hold else "Force loop running")
                         self.awaiting_reply = True
@@ -1055,12 +1071,14 @@ class Panel:
     def on_disconnect(self):
         if self.cpp_state is not None:
             self.log("State machine disconnected", "warn")
+            self.set_outcome("state machine disconnected")
         self.cpp_state = None
         self.joints = None
         self.reset_run()
         self.ml_release()
 
     def reset_run(self):
+        self.run_end()
         self.run_sent = self.loop_active = self.recording = self.paused = False
         self.awaiting_reply = self.stopping = False
         self.t_run = None
@@ -1068,6 +1086,66 @@ class Panel:
         self.robot_vals = None
         self.ml_begun = False
         self.sends.clear()
+
+    # ------------------------------------------------------------ run record
+    def set_outcome(self, text):
+        if self.runlog and not self.run_outcome:     # the first cause is the one that ended the run
+            self.run_outcome = text
+
+    def run_begin(self):
+        """First step of the force loop: open runs/<date_time>_<name> (runlog.py)."""
+        if self.mock or self.runlog:
+            return
+        ctrl = self.ctrl()
+        nets = {}
+        for nid in ctrl.get("networks", []):
+            path = self.selected.get(nid)
+            if nid == "sampler" and not self.checkpoint_label(self.selected.get("policy") or "").endswith("diffusion"):
+                continue
+            label = next((c["label"] for c in self.choices.get(nid, {}).get("list", []) if c["path"] == path), path)
+            nets[nid] = {"label": label, "path": path}
+        auto = ""
+        if "policy" in nets:
+            auto = self.checkpoint_label(nets["policy"]["path"] or "").replace(" · ", "_").replace(" ", "")
+            if "sampler" in nets:
+                auto += "_" + nets["sampler"]["path"]
+        elif ctrl.get("client") == "panel":
+            auto = f"constant_{self.fz_target:g}N"
+        name = (self.run_name or auto or "run") + ("_sim" if self.sim_robot else "")
+        info = {"name": self.run_name, "mode": self.apps["FORCE"]["label"] if self.app == "FORCE" else self.app,
+                "controller": ctrl.get("label", self.controller), "subject": "Phantom" if self.phantom else "Patient",
+                "simulated_robot": self.sim_robot, "loop_hz": self.loop_hz, "networks": nets,
+                "ml_params": self.ml_cfg.get("params", {}) if ctrl.get("client") == "ml" else None,
+                "ml_loaded": self.ml_info if ctrl.get("client") == "ml" else None,
+                "push_target_N": self.fz_target if ctrl.get("client") == "panel" else None,
+                "hold_xy": self.hold, "initial_pose": self.pose0, "code": self.code_version}
+        try:
+            self.runlog = RunLog(self.runs_dir, name, info)
+        except OSError as e:
+            self.log(f"Test not saved ({e}): the run goes on", "warn")
+            return
+        self.run_outcome = None
+        self.log(f"Saving the test in {self.runlog.folder}")
+
+    def run_step(self, robot, target, sent, ml=None):
+        if self.runlog and robot:
+            try:
+                self.runlog.step(robot, target, sent, ml)
+            except (OSError, ValueError) as e:
+                self.log(f"Test record stopped ({e}): the run goes on", "warn")
+                self.runlog.closed = True
+
+    def run_end(self):
+        if not self.runlog:
+            return
+        rl, outcome = self.runlog, self.run_outcome or "ended (C++ back in START)"
+        self.runlog, self.run_outcome = None, None
+        try:
+            rl.close(outcome)
+        except OSError as e:
+            self.log(f"Test record: {e}", "warn")
+        self.last_run = rl.name
+        self.log(f"Test saved: {rl.name} ({rl.steps} steps, {outcome})")
 
     # ------------------------------------------------------------------ ML
     def ml_request_cfg(self):
@@ -1147,10 +1225,12 @@ class Panel:
         self.ml_state, self.ml_key, self.ml_info = "off", None, ""
         if self.loop_active and self.ctrl().get("client") == "ml":
             self.log("Policy run stopped: no ML server", "bad")
+            self.set_outcome("ML server disconnected")
             self.send("QUIT")
 
     def ml_fail(self, reply):
         self.log(f"ML step failed ({reply or 'no answer'}): run stopped", "bad")
+        self.set_outcome(f"ML error: {reply or 'no answer'}")
         self.send("QUIT")
 
     def _wait_until(self, t):
@@ -1183,22 +1263,35 @@ class Panel:
             return self.ml_fail(r)
         self.steps.append((time.time(), a[8] if len(a) > 8 else diam, list(v)))
         self.ml_last = {"diameter": diam, "ms": ms, "frames_ok": nok, "done": done}
+        ml = {"diameter": f"{a[8] if len(a) > 8 else diam:.2f}", "diameter_mean": f"{diam:.2f}" if done else "",
+              "ms": f"{ms:.1f}", "frames_ok": nok, "done": int(done)}
+        target = (x, y, z, fz)
         # The action goes to the C++ as it is, like liralab_lerobot_control.py -> main.cpp. The limits are the ones of those
         # files: +-12 N in the ML server (force_limit), the box in Robot::SetEquilibriumPose.
         self._wait_until(self.next_send)
         if not self._loop_ok():
+            self.run_step(v, target, False, ml)           # paused or stopped: this action is not sent
             if self.paused and self.cpp_state == "Z_FORCE_CONTROL":
                 self.awaiting_reply = True           # answered after RESUME
             return
         if done:
+            self.run_step(v, target, False, ml)
             secs = time.time() - (self.t_run or time.time())
             self.result = f"Aorta found: mean diameter {diam:.1f} mm in {secs:.1f} s"
+            self.set_outcome(self.result)
             self.log(self.result)
+            rl = self.runlog                         # QUIT may close it before the report is made
             self.send("QUIT")                        # the arm first, then the report
             self.make_report(diam, secs)
+            if rl and self.found:
+                try:
+                    rl.set_result(self.found)
+                except OSError as e:
+                    self.log(f"Test record: result not saved ({e})", "warn")
             return
         self.next_send = time.time() + 1.0 / self.loop_hz
         self.sends.append(time.time())
+        self.run_step(v, target, True, ml)
         self.link.send(f"TARGET {x:.4f};{y:.4f};{z:.4f};{fz:.4f}")
 
     def make_report(self, diameter, secs):
@@ -1254,6 +1347,7 @@ class Panel:
             self.sends.append(now)
             # Fz < 0 = the probe pushes (how the sensor is mounted; same sign as the recordings and the policy).
             # A positive target would lift the arm.
+            self.run_step(self.robot_vals, (x, y, z, -self.fz_target), True)
             self.link.send(f"TARGET {x:.4f};{y:.4f};{z:.4f};{-self.fz_target:.2f}")
 
     # ------------------------------------------------------- manual control
@@ -1462,6 +1556,15 @@ class Panel:
                     self.log(f"{self.networks[nid]['label']}: {label}")
             if "dataset" in a:
                 self.dataset = str(a["dataset"]).strip()
+            if "run_name" in a:
+                rn = str(a["run_name"]).strip()
+                if not re.fullmatch(NAME_RE, rn):
+                    return {"ok": False, "msg": "Test name: letters, digits, _ . - only (at most 60)"}
+                if self.runlog:
+                    return {"ok": False, "msg": "The test is being saved: change the name after it ends"}
+                self.run_name = rn
+                if rn:
+                    self.log(f"Test name: {rn}")
             if "samples" in a:
                 try:
                     self.samples = max(0, int(a["samples"]))
@@ -1541,6 +1644,7 @@ class Panel:
         if name in ("stop", "quit"):
             if self.cpp_state not in (None, "START"):
                 self.log("STOP: back to START" if name == "stop" else "Closing the run", "bad" if name == "stop" else "info")
+                self.set_outcome("STOP pressed" if name == "stop" else "closed from the panel")
                 self.stopping = name == "stop"
                 self.send("QUIT")
             else:
@@ -1739,6 +1843,10 @@ class Panel:
             "controller": self.controller,
             "phantom": self.phantom,
             "dataset": self.dataset,
+            "run_name": self.run_name,
+            "run_saving": self.runlog.name if self.runlog else None,
+            "last_run": self.last_run,
+            "runs_dir": self.runs_dir,
             "samples": self.samples,
             "fz_target": self.fz_target,
             "fz_max": self.fz_max,
