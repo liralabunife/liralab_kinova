@@ -769,7 +769,6 @@ class Panel:
         # record of the runs on disk (runlog.py): one folder per force-control run, the panel log by day
         self.runs_dir = os.path.normpath(expand(cfg.get("runs_dir", "{repo}/../runs")))
         self.daily = None if mock else DailyLog(os.path.join(self.runs_dir, "panel_log"))
-        self.code_version = code_version(REPO)
         self.run_name = ""                # name given on the page (optional): runs/<date_time>_<name>
         self.runlog = None
         self.run_outcome = None           # first cause of the end of the run
@@ -831,6 +830,7 @@ class Panel:
         self.ml = MlLink(self, self.ml_cfg.get("host", "127.0.0.1"), int(self.ml_cfg.get("port", 5027)))
         self.ft_live = FtLive(self, cfg.get("ft_live", {}))
         self._rec_cache = {}
+        self._run_cache = {}
         self._rec_last = (None, -1)
         self.preview = EchoPreview(self)
         threading.Thread(target=self._force_loop, daemon=True).start()
@@ -1118,7 +1118,7 @@ class Panel:
                 "ml_params": self.ml_cfg.get("params", {}) if ctrl.get("client") == "ml" else None,
                 "ml_loaded": self.ml_info if ctrl.get("client") == "ml" else None,
                 "push_target_N": self.fz_target if ctrl.get("client") == "panel" else None,
-                "hold_xy": self.hold, "initial_pose": self.pose0, "code": self.code_version}
+                "hold_xy": self.hold, "initial_pose": self.pose0, "code": code_version(REPO)}
         try:
             self.runlog = RunLog(self.runs_dir, name, info)
         except OSError as e:
@@ -1763,6 +1763,87 @@ class Panel:
                 + f'<h3>{n}</h3><div>{csv_link}<a href="{n}.zip">download everything (.zip)</a></div>'
                   f'<p style="color:#8b95a3">{html.escape(d)}</p><div id="g">{imgs or "No images."}</div>')
 
+    # ----------------------------------------------------- saved tests (runs/)
+    RUN_FILES = ("run.json", "steps.csv", "log.txt")
+
+    def run_dir(self, name):
+        """Folder of a saved test (runs/<YYYYmmdd_HHMMSS>_<name>), None if the name is not one."""
+        if not re.fullmatch(r"\d{8}_\d{6}_[A-Za-z0-9_.-]{0,80}", name or ""):
+            return None
+        d = os.path.join(self.runs_dir, name)
+        return d if os.path.isdir(d) else None
+
+    def day_log(self, name):
+        """A file of runs/panel_log, None if the name is not one."""
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}[A-Za-z0-9_.-]{0,60}\.log", name or ""):
+            return None
+        p = os.path.join(self.runs_dir, "panel_log", name)
+        return p if os.path.isfile(p) else None
+
+    def run_info(self, d):
+        try:
+            with open(os.path.join(d, "run.json")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def runs(self):
+        out = []
+        try:
+            names = [e.name for e in os.scandir(self.runs_dir) if e.is_dir() and self.run_dir(e.name)]
+        except OSError:
+            names = []
+        for name in names:
+            d = self.run_dir(name)
+            try:
+                key = os.stat(os.path.join(d, "run.json")).st_mtime
+            except OSError:
+                key = None
+            if name not in self._run_cache or self._run_cache[name][0] != key:
+                i = self.run_info(d)
+                pol = (i.get("networks") or {}).get("policy", {}).get("label")
+                smp = (i.get("networks") or {}).get("sampler", {}).get("label")
+                res = i.get("result") or {}
+                self._run_cache[name] = (key, {
+                    "test": i.get("name", ""), "start": i.get("start", ""), "outcome": i.get("outcome"),
+                    "seconds": i.get("seconds"), "steps": i.get("steps"), "subject": i.get("subject"),
+                    "controller": i.get("controller"), "policy": pol, "sampler": smp.split(" (")[0] if smp else None,
+                    "push": i.get("push_target_N"), "sim": i.get("simulated_robot"), "diameter": res.get("diameter")})
+            out.append({"name": name, "active": bool(self.runlog and self.runlog.name == name), **self._run_cache[name][1]})
+        try:
+            days = sorted((e.name for e in os.scandir(os.path.join(self.runs_dir, "panel_log")) if self.day_log(e.name)),
+                          reverse=True)
+        except OSError:
+            days = []
+        return {"folder": self.runs_dir, "list": sorted(out, key=lambda r: r["name"], reverse=True), "days": days}
+
+    def run_data(self, name):
+        """run.json, the steps as columns (for the charts) and log.txt of a saved test."""
+        d = self.run_dir(name)
+        if not d:
+            return None
+        cols = ("t_run", "z", "fz", "target_z", "target_fz", "sent", "diameter_mm")
+        data = {k: [] for k in cols}
+        try:
+            with open(os.path.join(d, "steps.csv"), newline="") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        vals = {k: float(r[k]) if r[k] not in ("", None) else None for k in cols}
+                    except (ValueError, KeyError):
+                        continue
+                    for k, v in vals.items():
+                        data[k].append(v if v is None or math.isfinite(v) else None)
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(d, "log.txt"), errors="replace") as f:
+                log = f.read()[-200000:]
+        except OSError:
+            log = ""
+        return {"name": name, "path": d, "info": self.run_info(d), "steps": data, "log": log,
+                "files": [f for f in self.RUN_FILES if os.path.isfile(os.path.join(d, f))],
+                "active": bool(self.runlog and self.runlog.name == name)}
+
     # ------------------------------------------------------ ultrasound image
     def newest_recorded(self):
         """Newest complete img_N.png of the episode being recorded (the C++ numbers them without gaps)."""
@@ -1912,6 +1993,13 @@ def make_handler(panel):
                 self._send(200 if r else 404, json.dumps(r), "application/json")
             elif url.path.startswith("/recordings/"):
                 self._recording_file(url.path[len("/recordings/"):])
+            elif url.path == "/api/runs":
+                self._send(200, json.dumps(panel.runs()), "application/json")
+            elif url.path == "/api/run":
+                r = panel.run_data(parse_qs(url.query).get("name", [""])[0])
+                self._send(200 if r else 404, json.dumps(r), "application/json")
+            elif url.path.startswith("/runs/"):
+                self._run_file(url.path[len("/runs/"):], "dl=1" in (url.query or ""))
             elif url.path == "/api/state":
                 q = parse_qs(url.query)
                 since = int(q.get("since", ["0"])[0])
@@ -1980,6 +2068,45 @@ def make_handler(panel):
             except OSError:
                 return self._send(404, "not found", "text/plain")
             self._send(200, data, "image/png" if item.endswith(".png") else "text/csv; charset=utf-8")
+
+        def _run_file(self, rest, download):
+            """/runs/<test>/run.json | steps.csv | log.txt | <test>.zip and /runs/panel_log/<day>.log: nothing else.
+            ?dl=1 asks the browser to save the file instead of showing it."""
+            folder, _, item = rest.partition("/")
+            if folder == "panel_log":
+                path = panel.day_log(item)
+            else:
+                d = panel.run_dir(folder)
+                if d and item == folder + ".zip":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Disposition", f'attachment; filename="{folder}.zip"')
+                    self.end_headers()
+                    try:
+                        with zipfile.ZipFile(self.wfile, "w", zipfile.ZIP_DEFLATED) as z:
+                            for f in panel.RUN_FILES:
+                                if os.path.isfile(os.path.join(d, f)):
+                                    z.write(os.path.join(d, f), f"{folder}/{f}")
+                    except OSError:
+                        pass                                                              # download cancelled
+                    return
+                path = os.path.join(d, item) if d and item in panel.RUN_FILES else None
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except (OSError, TypeError):
+                return self._send(404, "not found", "text/plain")
+            ctype = {"json": "application/json", "csv": "text/csv; charset=utf-8"}.get(path.rsplit(".", 1)[-1],
+                                                                                       "text/plain; charset=utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            if download:
+                name = (folder + "_" + item) if folder != "panel_log" else item
+                self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.end_headers()
+            self.wfile.write(data)
 
         def do_POST(self):
             if self.path != "/api/action":

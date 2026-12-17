@@ -177,6 +177,25 @@
   #rec a { color:var(--acc); text-decoration:none; border:1px solid var(--line); border-radius:8px; padding:4px 10px; font-size:12px; background:var(--btn); }
   #rec a:hover { border-color:var(--acc); }
 
+  /* ---- saved tests (runs/): same place as the recordings */
+  #runs { position:absolute; inset:10px; z-index:4; background:var(--card); border:1px solid var(--acc); border-radius:12px;
+          padding:10px 12px; display:grid; grid-template-columns:300px minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); gap:8px 14px; }
+  #runs[hidden], #run-view[hidden] { display:none; }
+  #runs h2 { grid-column:1 / 3; font-size:13px; margin:0; display:flex; align-items:center; gap:10px; }
+  #runs-list { overflow:auto; }
+  #runs-list button { display:block; width:100%; text-align:left; margin-bottom:6px; padding:6px 9px; overflow:hidden; text-overflow:ellipsis; }
+  #runs-list .sub { font-size:12px; color:var(--dim); margin:10px 0 6px; }
+  #runs-list .ok { color:var(--ok); } #runs-list .bad { color:var(--warn); }
+  #run-view { display:flex; flex-direction:column; gap:8px; min-height:0; }
+  #run-sum { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:2px 18px; font-size:12px; flex:none; }
+  #run-sum div { display:flex; gap:8px; border-top:1px solid var(--line); padding:3px 0; min-width:0; }
+  #run-sum div b { color:var(--dim); font-weight:400; flex:none; } #run-sum div span { overflow-wrap:anywhere; }
+  #run-chart { width:100%; height:150px; flex:none; }
+  #run-log { flex:1 1 0; min-height:80px; overflow:auto; margin:0; background:#0d1014; border-radius:8px; padding:8px 10px;
+             font:12px/1.45 var(--mono); white-space:pre-wrap; color:#c9d1d9; }
+  #runs a { color:var(--acc); text-decoration:none; border:1px solid var(--line); border-radius:8px; padding:4px 10px; font-size:12px; background:var(--btn); }
+  #runs a:hover { border-color:var(--acc); }
+
   /* ---- results: aorta found. Over the cards, never over the header (STOP) */
   #found { position:absolute; inset:0; z-index:5; background:rgba(10,12,15,.72); display:flex; align-items:center; justify-content:center; padding:14px; }
   #found .box { background:var(--card); border:1px solid var(--ok); border-radius:14px; box-shadow:0 10px 50px rgba(0,0,0,.6); padding:16px 20px;
@@ -270,7 +289,7 @@
     </div>
 
     <div class="card grow scroll" id="c-mode">
-      <h2>Mode <span class="right"><button class="toggle" id="f-open" title="Last aorta found" hidden>🎯 Result</button> <button class="toggle" id="rec-open" title="Recorded episodes">📁 Recordings</button> <button class="toggle" id="rescan" title="Read the checkpoints again from disk">↻ checkpoints</button></span></h2>
+      <h2>Mode <span class="right"><button class="toggle" id="f-open" title="Last aorta found" hidden>🎯 Result</button> <button class="toggle" id="rec-open" title="Recorded episodes">📁 Recordings</button> <button class="toggle" id="runs-open" title="Saved tests (runs/) and the panel log by day">🗒 Tests</button> <button class="toggle" id="rescan" title="Read the checkpoints again from disk">↻ checkpoints</button></span></h2>
       <div class="row" id="apps"></div>
 
       <div id="opts-register" hidden>
@@ -361,6 +380,19 @@
       <canvas id="rec-chart"></canvas>
     </div>
     <div class="dim" id="rec-none">Choose a recording.</div>
+  </div>
+
+  <div id="runs" hidden>
+    <h2>Saved tests <span class="dim num" id="runs-folder"></span><button class="toggle" id="runs-reload" style="margin-left:auto">↻</button><button class="toggle" id="runs-close" title="Esc">✕ Close</button></h2>
+    <div id="runs-list"></div>
+    <div id="run-view" hidden>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b id="run-title"></b><span class="dim" id="run-state"></span><span style="margin-left:auto"></span>
+        <span id="run-links" style="display:flex;gap:8px;flex-wrap:wrap"></span></div>
+      <div id="run-sum"></div>
+      <canvas id="run-chart"></canvas>
+      <pre id="run-log"></pre>
+    </div>
+    <div class="dim" id="runs-none">Choose a test, or a day of the panel log.</div>
   </div>
 
   <div id="found" hidden><div class="box">
@@ -784,6 +816,93 @@ $('rec-pos').addEventListener('input', () => { recStop(); recShow(+$('rec-pos').
 $('rec-chart').addEventListener('click', e => { if (!R || R.t.length < 2) return; recStop();
   const c = $('rec-chart'); recShow(Math.round(Math.min(1, Math.max(0, (e.offsetX - 34) / (c.clientWidth - 42))) * (R.t.length - 1))); });
 
+// ---------------------------------------------------------- saved tests (runs/)
+let RUN = null;
+const fmtS = s => s == null ? '' : s >= 60 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${(+s).toFixed(0)} s`;
+async function runsOpen() {
+  $('runs').hidden = false;
+  try {
+    const j = await (await fetch('/api/runs')).json();
+    $('runs-folder').textContent = j.folder;
+    const what = r => r.policy ? r.policy + (r.sampler ? ' · ' + r.sampler : '') : r.push != null ? `constant force ${r.push} N` : (r.controller || '');
+    const end = r => r.active ? '<span class="ok">in progress</span>'
+      : r.diameter != null ? `<span class="ok">aorta ${r.diameter} mm</span>`
+      : r.outcome ? `<span class="bad">${esc(r.outcome)}</span>` : '<span class="bad">not closed</span>';
+    $('runs-list').innerHTML = (j.list.map(r => `<button data-run="${esc(r.name)}" ${RUN && RUN.name === r.name ? 'class="sel"' : ''}>
+        <b>${esc(r.test || r.name.slice(16) || r.name)}</b>${r.sim ? ' <span class="dim">(sim)</span>' : ''}<br>
+        <span class="dim">${esc(r.start.slice(8, 10) + '/' + r.start.slice(5, 7) + ' ' + r.start.slice(11, 16))} · ${esc(what(r))}${r.subject ? ' · ' + esc(r.subject) : ''}</span><br>
+        <span class="dim">${r.steps != null ? r.steps + ' steps · ' + fmtS(r.seconds) + ' · ' : ''}</span>${end(r)}</button>`).join('')
+      || '<div class="dim">No saved tests yet: START in Force control saves one.</div>')
+      + (j.days.length ? '<div class="sub">Panel log by day</div>' + j.days.map(d =>
+        `<button data-day="${esc(d)}" ${RUN && RUN.day === d ? 'class="sel"' : ''}>${esc(d)}</button>`).join('') : '');
+  } catch (e) { flash('saved tests not readable'); }
+}
+function runsClose() { $('runs').hidden = true; }
+function runSel(attr, v) { document.querySelectorAll('#runs-list button').forEach(b => b.classList.toggle('sel', b.dataset[attr] === v)); }
+function runLinks(base, files) {
+  $('run-links').innerHTML = files.map(([f, label]) =>
+    `<a href="${base}${encodeURIComponent(f)}" target="_blank">${esc(label)}</a><a href="${base}${encodeURIComponent(f)}?dl=1" title="Download">⤓</a>`).join('');
+}
+async function runLoad(name) {
+  const r = await fetch('/api/run?name=' + encodeURIComponent(name));
+  if (!r.ok) return flash('test not found');
+  RUN = await r.json(); runSel('run', name);
+  const i = RUN.info, nets = i.networks || {}, res = i.result || {}, base = '/runs/' + encodeURIComponent(name) + '/';
+  $('run-view').hidden = false; $('runs-none').hidden = true;
+  $('run-title').textContent = name; $('run-title').title = RUN.path;
+  $('run-state').textContent = RUN.active ? 'in progress (↻ to read it again)' : '';
+  runLinks(base, RUN.files.map(f => [f, f]));
+  $('run-links').insertAdjacentHTML('beforeend', `<a href="${base}${encodeURIComponent(name)}.zip">Download .zip</a>`);
+  const rows = [
+    ['Test name', i.name || '—'], ['Start', i.start], ['Duration', i.seconds != null ? fmtS(i.seconds) + ` · ${i.steps} steps` : '—'],
+    ['Outcome', i.outcome || (RUN.active ? 'in progress' : 'not closed')],
+    ['Mode', `${i.mode || ''} · ${i.controller || ''}`], ['Subject', (i.subject || '') + (i.simulated_robot ? ' · simulated robot' : '')],
+    ...Object.entries(nets).map(([k, v]) => [k, v.label]),
+    ...(i.push_target_N != null ? [['Push target', i.push_target_N + ' N']] : []),
+    ...(res.diameter != null ? [['Aorta', `${res.diameter} mm (min ${res.dmin} · max ${res.dmax}) in ${fmtS(res.seconds)}`],
+                                ['Push at the end', `${(+res.push).toFixed(1)} N (max ${(+res.push_max).toFixed(1)} N)`]] : []),
+    ['Loop', i.loop_hz + ' Hz'], ['Code', i.code || '?'],
+  ];
+  $('run-sum').innerHTML = rows.map(([k, v]) => `<div><b>${esc(k)}</b><span>${esc(v ?? '')}</span></div>`).join('');
+  $('run-chart').hidden = false;
+  $('run-log').textContent = RUN.log || '(empty)';
+  runChart();
+}
+async function dayLoad(d) {
+  const r = await fetch('/runs/panel_log/' + encodeURIComponent(d));
+  if (!r.ok) return flash('log not found');
+  RUN = { day: d }; runSel('day', d);
+  $('run-view').hidden = false; $('runs-none').hidden = true;
+  $('run-title').textContent = 'Panel log ' + d; $('run-title').title = ''; $('run-state').textContent = '';
+  runLinks('/runs/panel_log/', [[d, 'open']]);
+  $('run-sum').innerHTML = ''; $('run-chart').hidden = true;
+  const t = await r.text(); $('run-log').textContent = t || '(empty)';
+  $('run-log').scrollTop = $('run-log').scrollHeight;
+}
+function runChart() {                       // push measured / commanded (N) and depth from the start (mm)
+  const c = $('run-chart'), dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight, s = RUN && RUN.steps;
+  c.width = W * dpr; c.height = H * dpr;
+  const g = c.getContext('2d'); g.scale(dpr, dpr);
+  if (!s || s.t_run.length < 2) { g.fillStyle = '#8b95a3'; g.font = '12px system-ui'; g.fillText('No steps saved.', 10, 20); return; }
+  const n = s.t_run.length, T = s.t_run[n - 1] || 1, L = 40, Rm = 44;
+  const push = s.fz.map(v => v == null ? null : -v), tgt = s.target_fz.map(v => v == null ? null : -v);
+  const z0 = s.z.find(v => v != null) ?? 0, dz = s.z.map(v => v == null ? null : (v - z0) * 1000);
+  const rng = (a, lo, hi) => { for (const v of a) if (v != null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } return [lo, hi]; };
+  let [flo, fhi] = rng(tgt, ...rng(push, 0, 1)); let [zlo, zhi] = rng(dz, -1, 1);
+  const x = t => L + t / T * (W - L - Rm), yf = v => 8 + (fhi - v) / (fhi - flo) * (H - 24), yz = v => 8 + (zhi - v) / (zhi - zlo) * (H - 24);
+  g.font = '10px ui-monospace, monospace'; g.strokeStyle = '#2c333d'; g.lineWidth = 1;
+  for (const v of [flo, 0, fhi]) { g.beginPath(); g.moveTo(L, yf(v)); g.lineTo(W - Rm, yf(v)); g.stroke(); }
+  g.fillStyle = '#4c8dff'; g.fillText(fhi.toFixed(1), 2, yf(fhi) + 4); g.fillText(flo.toFixed(1), 2, yf(flo) + 4); g.fillText('N', 2, H / 2);
+  g.fillStyle = '#d29922'; g.fillText(zhi.toFixed(0), W - Rm + 6, yz(zhi) + 4); g.fillText(zlo.toFixed(0), W - Rm + 6, yz(zlo) + 4); g.fillText('mm', W - Rm + 6, H / 2);
+  g.fillStyle = '#8b95a3'; g.fillText('0 s', L, H - 3); g.fillText(T.toFixed(0) + ' s', W - Rm - 30, H - 3);
+  const line = (a, y, col, w, dash) => { g.strokeStyle = col; g.lineWidth = w; g.setLineDash(dash || []); g.beginPath(); let on = false;
+    a.forEach((v, k) => { if (v == null) { on = false; return; } on ? g.lineTo(x(s.t_run[k]), y(v)) : g.moveTo(x(s.t_run[k]), y(v)); on = true; }); g.stroke(); g.setLineDash([]); };
+  line(dz, yz, '#d29922', 1); line(tgt, yf, '#8a6bb0', 1, [4, 3]); line(push, yf, '#4c8dff', 2);
+  s.sent.forEach((v, k) => { if (v === 0) { g.fillStyle = 'rgba(210,153,34,.18)'; g.fillRect(x(s.t_run[k]) - 1, 4, 2, H - 18); } });
+  g.font = '11px system-ui'; [['push', '#4c8dff'], ['commanded', '#8a6bb0'], ['depth z', '#d29922']].forEach(([t, col], j) => {
+    g.fillStyle = col; g.fillText(t, L + 8 + j * 80, 14); });
+}
+
 function goPoint(i) {
   const p = S.manual.points[i], J = S.manual.joints; if (!p || !J) return;
   const d = Math.max(...p.q.map((x, k) => { let e = x - J.q[k]; if (k % 2 === 0) e = ((e % 360) + 540) % 360 - 180; return Math.abs(e); }));
@@ -982,8 +1101,13 @@ document.addEventListener('click', e => {
     return act('options', { dataset: `episode_${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}` }); }
   if (b.id === 'f-open') return showFound();
   if (b.id === 'f-close') { $('found').hidden = true; return; }
-  if (b.id === 'rec-open') return recOpen();
+  if (b.id === 'rec-open') { runsClose(); return recOpen(); }
   if (b.id === 'rec-close') return recClose();
+  if (b.id === 'runs-open') { recClose(); return runsOpen(); }
+  if (b.id === 'runs-close') return runsClose();
+  if (b.id === 'runs-reload') { runsOpen(); if (RUN && RUN.name) runLoad(RUN.name); else if (RUN && RUN.day) dayLoad(RUN.day); return; }
+  if (b.dataset.run) return runLoad(b.dataset.run);
+  if (b.dataset.day) return dayLoad(b.dataset.day);
   if (b.id === 'rec-play') return recPlay();
   if (b.dataset.rec) return recLoad(b.dataset.rec);
   if (b.id === 'k-joints') { kTab = kTab === 'joints' ? null : 'joints'; return kTab && S.phase !== 'MANUAL' ? act('manual_enter') : renderKinova(); }
@@ -1018,6 +1142,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.matches('input')) { e.target.blur(); return; }
   if (e.key === 'Escape' && !$('found').hidden) { $('found').hidden = true; return; }
   if (e.key === 'Escape' && !$('rec').hidden) return recClose();
+  if (e.key === 'Escape' && !$('runs').hidden) return runsClose();
   if (e.target.matches('input:not([type=range]), select, textarea') || e.metaKey || e.ctrlKey) return;
   const k = e.key.toLowerCase();
   if (k === ' ') { e.preventDefault(); return act('stop'); }

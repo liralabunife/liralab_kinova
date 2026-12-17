@@ -115,6 +115,8 @@ Every force-control run is saved, from the first loop step to START, in `~/Code/
 (no name: policy and sampler, or the push): `run.json` (what was used, how it ended), `steps.csv` (one row per step:
 robot pose and wrench, the TARGET sent, diameter, ML time) and `log.txt`. The whole panel log is in
 `runs/panel_log/<date>.log`. No images. Code: `panel/runlog.py`.
+**🗒 Tests** (Mode card) shows them from the page: list with result, summary, push / commanded push / depth over
+time, the log, and the files to open or download (also the .zip); below, the panel log of each day.
 
 Full screen ultrasound: **F** or double click. **Path 3D** (next to Mask and Center) shows the path of the robot in the current
 phase over the image: drag to rotate, double click to reset. The results window has the path from START.
